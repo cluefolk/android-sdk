@@ -45,7 +45,7 @@ class BridgeContractTest {
         appearance = null,
         logo = null,
         language = "en-US",
-        navigation = BridgeMessages.navigation("conversation", ""),
+        navigation = BridgeMessages.navigation("chat", "purchase", "I didn't get my gems"),
         unreadCount = 0,
         eventCursor = eventCursor,
         historySyncId = "b8f6",
@@ -63,6 +63,8 @@ class BridgeContractTest {
         val navigation = payloadRule(BridgeProtocol.SDK_BOOTSTRAP).getJSONObject("properties").getJSONObject("navigation")
         assertEquals(BridgeProtocol.NAVIGATION_SCREENS,
             strings(navigation.getJSONObject("properties").getJSONObject("screen").getJSONArray("enum")).toSet())
+        val status = payloadRule(BridgeProtocol.NATIVE_CONVERSATION_STATUS_CHANGED).getJSONObject("properties").getJSONObject("status")
+        assertEquals(BridgeProtocol.CONVERSATION_STATUSES, strings(status.getJSONArray("enum")).toSet())
     }
 
     @Test
@@ -75,6 +77,17 @@ class BridgeContractTest {
             assertTrue(name, request.type in BridgeProtocol.NATIVE_REQUESTS || request.type in replies)
             if (request.type.startsWith("native.")) assertTrue(name, request.type in BridgeProtocol.NATIVE_REQUESTS)
         }
+    }
+
+    @Test
+    fun resolutionWorkflowStatusesAreAccepted() {
+        fun envelope(status: String) = JSONObject(fixtures.getValue(BridgeProtocol.NATIVE_CONVERSATION_STATUS_CHANGED).toString())
+            .apply { getJSONObject("payload").put("status", status) }.toString()
+        for (status in listOf("new", "active", "awaiting_confirmation", "resolved"))
+            assertEquals(BridgeProtocol.NATIVE_CONVERSATION_STATUS_CHANGED, BridgeMessages.parse(envelope(status)).type)
+        // Retired statuses are not part of protocol 3.
+        for (status in listOf("open", "in_progress", "pending_agent", "pending_player", "closed"))
+            assertThrows(status, IllegalArgumentException::class.java) { BridgeMessages.parse(envelope(status)) }
     }
 
     @Test
@@ -195,8 +208,83 @@ class BridgeContractTest {
 
     @Test
     fun navigationUsesOnlyContractScreens() {
-        for (screen in BridgeProtocol.NAVIGATION_SCREENS) assertEquals(screen, BridgeMessages.navigation(screen, "").getString("screen"))
-        assertThrows(IllegalArgumentException::class.java) { BridgeMessages.navigation("new", "") }
-        assertThrows(IllegalArgumentException::class.java) { BridgeMessages.navigation("conversation", "x".repeat(129)) }
+        for (screen in BridgeProtocol.NAVIGATION_SCREENS)
+            assertEquals(mapOf("screen" to screen), plain(BridgeMessages.navigation(screen)))
+        for (screen in listOf("new", "conversation", ""))
+            assertThrows(screen, IllegalArgumentException::class.java) { BridgeMessages.navigation(screen) }
+    }
+
+    @Test
+    fun navigationCarriesCategoryAndMessageWithoutAConversationId() {
+        val rule = payloadRule(BridgeProtocol.SDK_BOOTSTRAP).getJSONObject("properties").getJSONObject("navigation")
+        val properties = rule.getJSONObject("properties")
+        assertFalse(rule.getBoolean("additionalProperties"))
+        assertEquals(setOf("screen", "category", "message"), properties.keySet())
+        assertEquals("^${BridgeMessages.CATEGORY.pattern}$", properties.getJSONObject("category").getString("pattern"))
+        assertEquals(BridgeMessages.MESSAGE_MAX_LENGTH, properties.getJSONObject("message").getInt("maxLength"))
+
+        assertEquals(mapOf("screen" to "chat", "category" to "purchase", "message" to "Hello"),
+            plain(BridgeMessages.navigation("chat", "purchase", "Hello")))
+        assertEquals(mapOf("screen" to "chat", "message" to "m".repeat(2000)),
+            plain(BridgeMessages.navigation("chat", null, "m".repeat(2000))))
+        // Null and empty values are left out.
+        assertEquals(mapOf("screen" to "chat"), plain(BridgeMessages.navigation("chat", "", "")))
+        assertEquals(mapOf("screen" to "chat", "category" to "a"), plain(BridgeMessages.navigation("chat", "a", null)))
+
+        for (category in listOf("Purchase", "1st", "_x", "has space", "a-b", "a".repeat(51)))
+            assertFalse(category, BridgeMessages.validCategory(category))
+        assertTrue(BridgeMessages.validCategory("a" + "b_9".repeat(16) + "c"))
+        assertThrows(IllegalArgumentException::class.java) { BridgeMessages.navigation("chat", "Purchase") }
+        assertThrows(IllegalArgumentException::class.java) { BridgeMessages.navigation("chat", null, "m".repeat(2001)) }
+    }
+
+    @Test
+    fun openUrlRulesMatchTheSchema() {
+        val rule = payloadRule(BridgeProtocol.NATIVE_OPEN_URL)
+        assertFalse(rule.getBoolean("additionalProperties"))
+        assertEquals(setOf("url"), strings(rule.getJSONArray("required")).toSet())
+        val url = rule.getJSONObject("properties").getJSONObject("url")
+        assertEquals(BridgeMessages.URL_START.pattern, url.getString("pattern"))
+        assertEquals(BridgeMessages.URL_MAX_LENGTH, url.getInt("maxLength"))
+        val request = BridgeMessages.parse(fixtures.getValue(BridgeProtocol.NATIVE_OPEN_URL).toString())
+        assertEquals(request.payload.getString("url"), BridgeMessages.externalUrl(request.payload))
+    }
+
+    @Test
+    fun openUrlAcceptsOnlyWebLinks() {
+        fun link(value: Any) = BridgeMessages.externalUrl(JSONObject().put("url", value))
+        for (accepted in listOf(
+            "https://example.com",
+            "http://example.com/help?topic=gems#refund",
+            "https://example.com:8443/a/b",
+            "https://support.example.co.uk/%D0%BF",
+            "https://example.com/" + "a".repeat(2048 - 20),
+        )) assertEquals(accepted, link(accepted))
+        val rejected = listOf(
+            "javascript:alert(1)",
+            "intent://scan#Intent;scheme=zxing;end",
+            "file:///data/data/game/secret",
+            "content://com.game.provider/file",
+            "market://details?id=com.game",
+            "mailto:support@example.com",
+            "HTTPS://example.com",
+            "https:example.com",
+            "https://",
+            "https:///path",
+            "https://user:password@example.com",
+            "https://example.com@evil.example",
+            "https://exa mple.com",
+            " https://example.com",
+            "https://example.com/" + "a".repeat(2048),
+        )
+        for (value in rejected) assertThrows(value, IllegalArgumentException::class.java) { link(value) }
+        assertThrows(IllegalArgumentException::class.java) { link(7) }
+        assertThrows(IllegalArgumentException::class.java) {
+            BridgeMessages.externalUrl(JSONObject().put("url", "https://example.com").put("target", "_blank"))
+        }
+        // The whole envelope is refused before native code sees the link.
+        val envelope = JSONObject(fixtures.getValue(BridgeProtocol.NATIVE_OPEN_URL).toString())
+        envelope.getJSONObject("payload").put("url", "javascript:alert(1)")
+        assertThrows(IllegalArgumentException::class.java) { BridgeMessages.parse(envelope.toString()) }
     }
 }

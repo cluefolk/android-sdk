@@ -3,6 +3,8 @@ package com.cluefolk.sdk
 import android.annotation.SuppressLint
 import android.app.Application
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.webkit.ValueCallback
@@ -10,6 +12,7 @@ import android.webkit.WebChromeClient
 import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.net.toUri
 import android.content.MutableContextWrapper
 import android.os.Bundle
 import android.view.ViewGroup
@@ -36,7 +39,7 @@ class SupportActivity : ComponentActivity() {
         return try {
             filePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             true
-        } catch (_: android.content.ActivityNotFoundException) {
+        } catch (_: ActivityNotFoundException) {
             false
         }
     }
@@ -131,6 +134,7 @@ internal class SupportView(
                 return loader.shouldInterceptRequest(uri) ?: WidgetAssets.notFound()
             }
 
+            // The page never leaves the widget; links reach the browser only through native.openUrl.
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 !request.isForMainFrame || Cluefolk.origin(request.url.toString()) != Cluefolk.origin(url)
 
@@ -209,13 +213,17 @@ internal class SupportView(
                         }
                         BridgeProtocol.NATIVE_CONVERSATION_STATUS_CHANGED -> {
                             val status = payload.getString("status")
-                            require(status in setOf("open", "pending_agent", "pending_player", "resolved", "closed"))
+                            require(status in BridgeProtocol.CONVERSATION_STATUSES)
                             Cluefolk.notifyConversationStatusChanged(identifier(payload, "conversationId"), status)
                             respond(BridgeProtocol.SDK_ACK)
                         }
                         BridgeProtocol.NATIVE_MESSAGE_SENT -> {
                             Cluefolk.notifyMessageSent(identifier(payload, "conversationId"), identifier(payload, "messageId"))
                             respond(BridgeProtocol.SDK_ACK)
+                        }
+                        BridgeProtocol.NATIVE_OPEN_URL -> {
+                            if (openExternal(BridgeMessages.externalUrl(payload))) respond(BridgeProtocol.SDK_ACK)
+                            else respond(BridgeProtocol.SDK_ERROR, JSONObject().put("code", "URL_UNAVAILABLE"))
                         }
                     }
                 } catch (_: Exception) {
@@ -230,6 +238,24 @@ internal class SupportView(
 
     private fun identifier(payload: JSONObject, key: String): String =
         payload.getString(key).also { require(it.length in 1..128) }
+
+    // A link from the widget (already limited to http and https by BridgeMessages.externalUrl)
+    // opens in the system browser or the app that handles it, outside the game.
+    private fun openExternal(link: String): Boolean {
+        val target = link.toUri()
+        if ((target.scheme != "http" && target.scheme != "https") || target.host.isNullOrEmpty()) return false
+        val host = context.baseContext as? Activity
+        val intent = Intent(Intent.ACTION_VIEW, target).addCategory(Intent.CATEGORY_BROWSABLE)
+        if (host == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            (host ?: app).startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
 
     fun attach(activity: Activity) {
         (web.parent as? ViewGroup)?.removeView(web)

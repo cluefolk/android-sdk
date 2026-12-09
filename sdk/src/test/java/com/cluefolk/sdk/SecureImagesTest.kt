@@ -42,7 +42,7 @@ class SecureImagesTest {
     private fun uuid(index: Int) = "00000000-0000-4000-8000-%012x".format(index)
 
     private fun file(namespace: String, id: String) = File(directory,
-        MessageDigest.getInstance("SHA-256").digest("$namespace/$id".toByteArray()).joinToString("") { "%02x".format(it) })
+        MessageDigest.getInstance("SHA-256").digest(namespace.toByteArray()).joinToString("") { "%02x".format(it) } + "." + id)
 
     private fun records() = directory.listFiles().orEmpty().filter { !it.name.endsWith(".tmp") }
 
@@ -137,16 +137,50 @@ class SecureImagesTest {
     }
 
     @Test
-    fun clearRemovesEveryCopy() {
+    fun clearRemovesOnlyThatAccountsCopies() {
         val images = store()
-        images.clear()
+        images.clear(account)
         for (index in 0 until 3) images.write(account, uuid(index), jpeg(index))
         images.write(other, id, jpeg(9))
-        images.clear()
-        assertEquals(0, directory.listFiles()!!.size)
-        assertNull(images.read(other, id))
+        images.clear(account)
+        assertEquals(listOf(file(other, id)), directory.listFiles()!!.toList())
+        for (index in 0 until 3) assertNull(images.read(account, uuid(index)))
+        assertArrayEquals(jpeg(9), images.read(other, id))
         images.write(account, id, jpeg(1))
         assertNotNull(images.read(account, id))
+    }
+
+    @Test
+    fun moveReKeysCopiesToTheMergedAccount() {
+        val images = store()
+        for (index in 0 until 3) images.write(account, uuid(index), jpeg(index))
+        images.write(other, id, jpeg(9))
+        val ages = (0 until 3).map { file(account, uuid(it)).lastModified() }
+        // A corrupt copy is dropped instead of moved.
+        file(account, uuid(2)).writeBytes(file(account, uuid(2)).readBytes().copyOf(20))
+        images.move(account, other)
+        for (index in 0 until 2) {
+            assertFalse(file(account, uuid(index)).exists())
+            assertNull(images.read(account, uuid(index)))
+            assertArrayEquals(jpeg(index), images.read(other, uuid(index)))
+            assertEquals(ages[index], file(other, uuid(index)).lastModified())
+        }
+        assertNull(images.read(other, uuid(2)))
+        assertArrayEquals(jpeg(9), images.read(other, id))
+        assertEquals(3, records().size)
+        // The moved copies are sealed for their new account, not just renamed.
+        file(other, uuid(0)).copyTo(file(account, uuid(0)))
+        assertNull(images.read(account, uuid(0)))
+        images.move(other, other)
+        images.move("project/https://cluefolk.com/nobody", other)
+        assertEquals(3, records().size)
+    }
+
+    @Test
+    fun moveWithAKeyFailureKeepsTheCopies() {
+        store().write(account, id, jpeg(1))
+        assertThrows(IOException::class.java) { store { throw IOException("Keystore unavailable") }.move(account, other) }
+        assertArrayEquals(jpeg(1), store().read(account, id))
     }
 
     @Test

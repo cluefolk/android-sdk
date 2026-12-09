@@ -1,8 +1,9 @@
 package com.cluefolk.sdk
 
+import java.net.URI
 import org.json.JSONObject
 
-/** Pure bridge v2 envelopes and payloads; see bridge.schema.json in the test resources. */
+/** Pure bridge v3 envelopes and payloads; see bridge.schema.json in the test resources. */
 internal object BridgeMessages {
     class Request(val id: String, val type: String, val payload: JSONObject)
 
@@ -12,6 +13,10 @@ internal object BridgeMessages {
     const val IMAGE_DATA_MAX_LENGTH = 120_000
     val IMAGE_ID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
     val BASE64 = Regex("[A-Za-z0-9+/]+=*")
+    val CATEGORY = Regex("[a-z][a-z0-9_]{0,49}")
+    const val MESSAGE_MAX_LENGTH = 2000
+    const val URL_MAX_LENGTH = 2048
+    val URL_START = Regex("^https?://")
 
     private val envelopeKeys = setOf("protocol", "version", "requestId", "type", "payload")
     private val cursor = Regex("[0-9]{1,20}:[0-9]{1,19}")
@@ -66,7 +71,7 @@ internal object BridgeMessages {
                 exact(setOf("conversationId", "status"))
                 string("conversationId")
                 val status = payload.get("status") as? String
-                require(status != null && status in setOf("open", "pending_agent", "pending_player", "resolved", "closed"))
+                require(status != null && status in BridgeProtocol.CONVERSATION_STATUSES)
             }
             BridgeProtocol.NATIVE_MESSAGE_SENT -> {
                 exact(setOf("conversationId", "messageId"))
@@ -83,6 +88,7 @@ internal object BridgeMessages {
                 require(payload.get("content") is JSONObject || payload.get("content") == JSONObject.NULL)
             }
             BridgeProtocol.NATIVE_IMAGE_PUT, BridgeProtocol.NATIVE_IMAGE_GET -> image(type, payload)
+            BridgeProtocol.NATIVE_OPEN_URL -> externalUrl(payload)
         }
     }
 
@@ -102,9 +108,32 @@ internal object BridgeMessages {
         return ImageRequest(id, data)
     }
 
-    fun navigation(screen: String, id: String): JSONObject {
-        require(screen in BridgeProtocol.NAVIGATION_SCREENS && id.length <= 128)
-        return JSONObject().put("screen", screen).put("id", id)
+    /**
+     * The link of native.openUrl: an http or https URL with a host and no user info, at most
+     * 2048 characters. Anything else (javascript:, intent:, file:, market: ...) is rejected.
+     */
+    fun externalUrl(payload: JSONObject): String {
+        require(payload.keys().asSequence().toSet() == setOf("url"))
+        val url = payload.get("url") as? String
+        require(url != null && url.length <= URL_MAX_LENGTH && URL_START.containsMatchIn(url))
+        val parsed = runCatching { URI(url) }.getOrNull()
+        require(parsed != null && parsed.scheme in setOf("http", "https"))
+        val authority = parsed.rawAuthority
+        require(!authority.isNullOrEmpty() && '@' !in authority)
+        return url
+    }
+
+    fun validCategory(value: String): Boolean = CATEGORY.matches(value)
+
+    fun validMessage(value: String): Boolean = value.length <= MESSAGE_MAX_LENGTH
+
+    /** sdk.bootstrap navigation; [category] and [message] are left out when null or empty. */
+    fun navigation(screen: String, category: String? = null, message: String? = null): JSONObject {
+        require(screen in BridgeProtocol.NAVIGATION_SCREENS)
+        val value = JSONObject().put("screen", screen)
+        if (!category.isNullOrEmpty()) value.put("category", category.also { require(validCategory(it)) })
+        if (!message.isNullOrEmpty()) value.put("message", message.also { require(validMessage(it)) })
+        return value
     }
 
     fun eventCursor(value: Any?): String? = (value as? String)?.takeIf { cursor.matches(it) }

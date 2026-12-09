@@ -58,6 +58,12 @@ object Cluefolk {
         fun complete(token: String?, error: String?)
     }
 
+    /**
+     * Gives the SDK a fresh identity token from the game backend. It is asked once when support
+     * opens while the player is anonymous, and when a new session is needed. Complete with a
+     * token, or with an error when the player is not signed in to the game; support then stays
+     * anonymous. An answer that takes longer than 15 seconds counts as an error.
+     */
     fun interface IdentityTokenProvider {
         fun getToken(callback: IdentityCallback)
     }
@@ -67,7 +73,6 @@ object Cluefolk {
         fun onCluefolkOpened()
         fun onCluefolkClosed()
         fun onCluefolkUnreadChanged(count: Int)
-        fun onCluefolkIdentityTokenRequired(requestId: String)
         fun onCluefolkConversationCreated(conversationId: String)
         fun onCluefolkConversationStatusChanged(conversationId: String, status: String)
         fun onCluefolkMessageSent(conversationId: String, messageId: String)
@@ -81,12 +86,16 @@ object Cluefolk {
     private val main = Handler(Looper.getMainLooper())
     private val network = Executors.newSingleThreadExecutor()
     private val storageIO = Executors.newSingleThreadExecutor()
+    private var storageTransfers: StorageTransfers? = null
     private lateinit var context: Application
     internal var options: Options? = null
         private set
 
     private var session: Session? = null
     private var lastVerifiedExternalId: String? = null
+    // The anonymous player of this install whose drafts and image copies move to the
+    // verified player when the server reports a merge.
+    private var anonymousPlayerId: String? = null
     private var installSecret: String? = null
     private var sliding = false
     @Volatile private var ready = false
@@ -94,7 +103,10 @@ object Cluefolk {
     @Volatile private var lifetime = UUID.randomUUID().toString()
     private var provider: IdentityTokenProvider? = null
     private var refreshWaiters: MutableList<(String?) -> Unit>? = null
-    private var pendingIdentity: Pair<String, IdentityCallback>? = null
+    // A sign-in with an identity token in flight; repeated calls for the same subject join it.
+    private class SignIn(val subject: String?, val callbacks: MutableList<(String?) -> Unit>)
+    private var pendingSignIn: SignIn? = null
+    private var identityRevision = UUID.randomUUID().toString()
     private var activityReference: WeakReference<SupportActivity>? = null
     internal var activity: SupportActivity?
         get() = activityReference?.get()
@@ -108,7 +120,7 @@ object Cluefolk {
         get() = supportViewReference?.get()
         set(value) { supportViewReference = value?.let { WeakReference(it) } }
     private var supportOpened = false
-    private var navigation = BridgeMessages.navigation("home", "")
+    private var navigation = BridgeMessages.navigation("home")
     // The game's own player ID for anonymous players: null until the game sets one, "" once cleared.
     private var gamePlayerId: String? = null
     private var gamePlayerIdSending = false
@@ -153,12 +165,20 @@ object Cluefolk {
     // The theme from setAppearance; null is the default. Its rotation decides how support turns.
     private var theme: Appearance? = null
     private var logo: String? = null
-    private var conversationContext = JSONObject()
+    private val accountData = AccountData()
+    private var conversationContext: JSONObject
+        get() = accountData.context
+        set(value) { accountData.context = value }
     private var listener: EventListener? = null
-    private var attributeValues = JSONObject()
-    private val attributeUnset = mutableSetOf<String>()
+    private var attributeValues: JSONObject
+        get() = accountData.attributes
+        set(value) { accountData.attributes = value }
+    private val attributeUnset: MutableSet<String>
+        get() = accountData.unset
     private var attributeSending = false
-    private var attributeBatch: Pair<String, JSONObject>? = null
+    private var attributeBatch: Pair<String, JSONObject>?
+        get() = accountData.batch
+        set(value) { accountData.batch = value }
     private var attributeRevision = 0L
     private var attributeScheduled = false
 
@@ -170,6 +190,7 @@ object Cluefolk {
         val application = app.applicationContext as Application
         context = application
         options = config
+        storageTransfers = transfers(application, config)
         val packageInfo = application.packageManager.getPackageInfo(application.packageName, 0)
         metadata = JSONObject()
             .put("platform", "android").put("sdkVersion", VERSION).put("language", language)
@@ -181,9 +202,9 @@ object Cluefolk {
         application.registerActivityLifecycleCallbacks(lifecycle)
         val expected = lifetime
         network.execute {
-            val stored = unseal(application, "cluefolk", "session", config)
+            val saved = unseal(application, "cluefolk", "session", config)
                 ?.let { runCatching { Session.parse(it, it.getLong("expires")) }.getOrNull() }
-                ?.takeIf { it.expires > System.currentTimeMillis() }
+            val stored = saved?.takeIf { it.expires > System.currentTimeMillis() }
             val verified = unseal(application, "cluefolk", "verified", config)?.optString("externalUserId")
             val secret = loadInstallSecret(application, config)
             val icon = gameIcon(application, config.logoResource)
@@ -191,9 +212,13 @@ object Cluefolk {
                 if (lifetime != expected) return@post
                 logo = icon
                 session = stored
+                saved?.let { accountData.adopt(it, emptyList()) }
+                // An expired anonymous session still names the player whose local data a merge moves.
+                anonymousPlayerId = saved?.takeIf { it.kind == "anonymous" }?.playerId
                 lastVerifiedExternalId = verified?.ifEmpty { null }
                 installSecret = secret
                 ready = true
+                drainAccountTransfers()
                 listener?.onCluefolkReady()
                 main.post(unreadPoll)
                 consumePendingPush()
@@ -238,20 +263,16 @@ object Cluefolk {
             theme = null
             logo = null
             options = null
+            storageTransfers = null
         }
     }
 
-    /** Answers the identityTokenRequired SDK event; stale request IDs are ignored. */
-    @JvmStatic
-    fun completeIdentityToken(requestId: String, token: String, error: String) {
-        onMain {
-            val pending = pendingIdentity ?: return@onMain
-            if (pending.first != requestId) return@onMain
-            pendingIdentity = null
-            pending.second.complete(token.ifEmpty { null }, error.ifEmpty { null })
-        }
-    }
-
+    /**
+     * Signs the player in with an identity token from the game backend. The current session stays
+     * in use until the new one is ready, so a failure leaves it as it was. When the player is
+     * already signed in as the token's `sub`, this completes at once without a request, and calls
+     * for the same player while one is in flight share its result.
+     */
     @JvmStatic
     fun loginWithIdentity(token: String, callback: Callback) {
         onMain {
@@ -260,87 +281,170 @@ object Cluefolk {
                 return@onMain
             }
             val currentLifetime = lifetime
-            val previous = session
-            reset()
-            val expected = generation
-            if (previous != null) request("/sessions/logout", token = previous.token) { _, _ -> }
-            createSession(token, null, expected) { error ->
+            signIn(token, closePrevious = true) { error ->
                 if (lifetime == currentLifetime) callback.complete(error)
             }
         }
     }
 
+    // Creates a verified session and swaps it in only on success; the latest call wins. With
+    // [closePrevious] (the game's own sign-in) support shown or opening for the previous session
+    // closes; the provider sign-in of an opening support screen keeps it going with the new session.
+    private fun signIn(token: String, closePrevious: Boolean, callback: (String?) -> Unit) {
+        val subject = IdentityToken.subject(token)
+        val pending = pendingSignIn
+        if (IdentityToken.alreadySignedIn(session, subject, System.currentTimeMillis())) {
+            identityRevision = UUID.randomUUID().toString()
+            pendingSignIn = null
+            callback(null)
+            return
+        }
+        if (pending != null && subject != null && pending.subject == subject) {
+            pending.callbacks.add(callback)
+            return
+        }
+        val attempt = SignIn(subject, mutableListOf(callback))
+        identityRevision = UUID.randomUUID().toString()
+        pendingSignIn = attempt
+        val expected = generation
+        createSession(token, null, expected) { created, error ->
+            val latest = pendingSignIn === attempt
+            if (latest) pendingSignIn = null
+            val result = when {
+                created == null -> error
+                // A later sign-in or a logout came first.
+                !latest || generation != expected -> "ACCOUNT_CHANGED".also { discard(created) }
+                else -> install(created, replace = true, closePrevious = closePrevious)
+            }
+            attempt.callbacks.forEach { it(result) }
+            if (result == null) consumePendingPush()
+        }
+    }
+
+    /** A new session with its first history pages, not in use yet. */
+    private class Created(val session: Session, val response: JSONObject, val unread: Int, val history: List<JSONObject>, val mergeSources: List<String>)
+
     /**
      * POST /sessions with [identityToken], otherwise /sessions/anonymous; both carry the install secret.
      * An anonymous session claims the game's player ID, else [claimed] (the last verified external ID).
+     * The first history pages load before [callback]; a session that fails on the way or arrives
+     * after an account change is logged out again.
      */
-    private fun createSession(identityToken: String?, claimed: String?, expected: String, callback: (String?) -> Unit) {
-        val config = options ?: return callback("NOT_INITIALIZED")
-        val secret = installSecret ?: return callback("NOT_READY")
+    private fun createSession(identityToken: String?, claimed: String?, expected: String, callback: (Created?, String?) -> Unit) {
+        val config = options ?: return callback(null, "NOT_INITIALIZED")
+        val secret = installSecret ?: return callback(null, "NOT_READY")
         val body = JSONObject().put("projectId", config.projectId).put("installSecret", secret)
         if (identityToken != null) body.put("identityToken", identityToken)
         else (gamePlayerId ?: claimed)?.takeIf { it.isNotEmpty() }?.let { body.put("claimedExternalId", it) }
-        val currentLifetime = lifetime
         request(if (identityToken != null) "/sessions" else "/sessions/anonymous", body = body) { result, error ->
-            if (lifetime != currentLifetime) return@request
-            if (generation != expected) {
-                result?.optString("sessionToken")?.takeIf { error == null && it.isNotEmpty() }?.let {
-                    request("/sessions/logout", token = it) { _, _ -> }
-                }
-                callback("ACCOUNT_CHANGED")
-                return@request
+            val token = result?.optString("sessionToken")?.takeIf { error == null && it.isNotEmpty() }
+            fun fail(code: String) {
+                if (token != null) request("/sessions/logout", token = token) { _, _ -> }
+                callback(null, code)
             }
-            if (error == "HTTP_403" && errorCode(result) == "IDENTITY_REQUIRED") {
-                callback("IDENTITY_REQUIRED")
-                return@request
-            }
-            if (error != null || result == null) {
-                callback(error ?: "INVALID_RESPONSE")
-                return@request
-            }
+            if (generation != expected) return@request fail("ACCOUNT_CHANGED")
+            if (error == "HTTP_403" && errorCode(result) == "IDENTITY_REQUIRED") return@request callback(null, "IDENTITY_REQUIRED")
+            if (error != null || result == null) return@request callback(null, error ?: "INVALID_RESPONSE")
             val stored: Session
             val unread: Int
             try {
                 stored = Session.parse(result, Timestamps.parseRfc3339(result.getString("sessionExpiresAt")))
                 unread = result.getInt("unreadCount")
             } catch (_: Exception) {
-                callback("INVALID_RESPONSE")
-                return@request
+                return@request fail("INVALID_RESPONSE")
             }
-            try {
-                persist(stored)
-                if (stored.kind == "verified") seal(context, "cluefolk", "verified", config,
-                    JSONObject().put("externalUserId", stored.externalUserId))
-            } catch (_: Exception) {
-                callback("SESSION_STORAGE_FAILED")
-                return@request
-            }
-            session = stored
-            if (stored.kind == "verified") lastVerifiedExternalId = stored.externalUserId
-            scheduleAttributes()
-            syncGamePlayerId()
-            historyPages = emptyList()
-            historySyncId = UUID.randomUUID().toString()
-            notifyUnreadChanged(unread)
-            if (lifetime != currentLifetime) return@request
-            if (generation != expected) { callback("ACCOUNT_CHANGED"); return@request }
-            eventCursor = BridgeMessages.eventCursor(result.opt("eventCursor"))
-            loadInitialHistory(result.optJSONObject("history"), stored.token, expected) { pages, failure ->
-                if (lifetime != currentLifetime) return@loadInitialHistory
-                if (generation != expected) {
-                    callback("ACCOUNT_CHANGED")
-                    return@loadInitialHistory
+            loadLocalMerges(stored, expected) { sources, mergeError ->
+                if (mergeError != null) return@loadLocalMerges fail(mergeError)
+                loadInitialHistory(result.optJSONObject("history"), stored.token, expected) { pages, failure ->
+                    if (failure != null) fail(failure)
+                    else callback(Created(stored, result, unread, pages, sources), null)
                 }
-                if (failure != null) {
-                    callback(failure)
-                    return@loadInitialHistory
-                }
-                historyPages = pages
-                historySyncId = UUID.randomUUID().toString()
-                consumePendingPush()
-                callback(null)
             }
         }
+    }
+
+    private fun discard(created: Created) {
+        request("/sessions/logout", token = created.session.token) { _, _ -> }
+    }
+
+    /**
+     * Makes [created] the current session. [replace] marks a sign-in that supersedes the current
+     * session: work in flight for the previous one is dropped and its credential revoked. Returns
+     * an error code when the session cannot be stored; the previous one then stays.
+     */
+    private fun install(created: Created, replace: Boolean, closePrevious: Boolean): String? {
+        val config = options ?: return "NOT_INITIALIZED"
+        val stored = created.session
+        val previous = session
+        try {
+            for (anonymous in created.mergeSources) {
+                checkNotNull(storageTransfers).enqueue(namespace(config, anonymous), namespace(config, stored.playerId))
+            }
+            persist(stored)
+            if (stored.kind == "verified") seal(context, "cluefolk", "verified", config,
+                JSONObject().put("externalUserId", stored.externalUserId))
+        } catch (_: Exception) {
+            runCatching {
+                if (previous != null) persist(previous)
+                else context.getSharedPreferences("cluefolk", Context.MODE_PRIVATE).edit { remove("session") }
+            }
+            discard(created)
+            return "SESSION_STORAGE_FAILED"
+        }
+        var waiters: List<(String?) -> Unit>? = null
+        if (replace) {
+            if (closePrevious) closeSupport()
+            generation = UUID.randomUUID().toString()
+            waiters = refreshWaiters
+            refreshWaiters = null
+            sliding = false
+            unreadRefreshing = false
+            gamePlayerIdSending = false
+            attributeScheduled = false
+            attributeSending = false
+            if (previous != null && previous.token != stored.token) request("/sessions/logout", token = previous.token) { _, _ -> }
+        }
+        // Every adoption, including automatic renewal and recovery after 401,
+        // checks the owner before any buffered values can use the new token.
+        val continuingAccount = accountData.adopt(stored, created.mergeSources)
+        // An existing WebView holds account-bound caches. A different player
+        // starts with a fresh view, including after implicit session recovery.
+        val previousView = supportView?.takeIf { !continuingAccount }
+        session = stored
+        if (stored.kind == "verified") lastVerifiedExternalId = stored.externalUserId
+        if (stored.kind == "anonymous") anonymousPlayerId = stored.playerId
+        else if (anonymousPlayerId in created.mergeSources) {
+            anonymousPlayerId = null
+        }
+        drainAccountTransfers()
+        historyPages = created.history
+        historySyncId = UUID.randomUUID().toString()
+        eventCursor = BridgeMessages.eventCursor(created.response.opt("eventCursor"))
+        scheduleAttributes()
+        syncGamePlayerId()
+        notifyUnreadChanged(created.unread)
+        waiters?.forEach { it("ACCOUNT_CHANGED") }
+        if (previousView != null && supportView === previousView) closeSupport()
+        return null
+    }
+
+    /** Repeatable after a lost login response or failed history preload. */
+    private fun loadLocalMerges(account: Session, expected: String, completion: (List<String>, String?) -> Unit) {
+        if (account.kind != "verified") return completion(emptyList(), null)
+        val sources = mutableSetOf<String>()
+        val cursors = mutableSetOf<String>()
+        fun page(cursor: String) {
+            request("/sessions/merges" + if (cursor.isEmpty()) "" else "?cursor=" + Uri.encode(cursor), "GET", account.token) { result, error ->
+                if (generation != expected) return@request completion(emptyList(), "ACCOUNT_CHANGED")
+                if (error != null || result == null) return@request completion(emptyList(), error ?: "INVALID_RESPONSE")
+                val data = runCatching { LocalMergePage(result).also {
+                    require(account.playerId !in it.sources && (it.next.isEmpty() || cursors.add(it.next)))
+                } }.getOrNull() ?: return@request completion(emptyList(), "INVALID_RESPONSE")
+                sources.addAll(data.sources)
+                if (data.next.isEmpty()) completion(sources.sorted(), null) else page(data.next)
+            }
+        }
+        page("")
     }
 
     private fun loadInitialHistory(
@@ -377,10 +481,15 @@ object Cluefolk {
         return historyPages[index]
     }
 
+    /**
+     * Calls back once a usable session exists. A new one is verified with a token from the
+     * identity provider when one is set; otherwise, or when that fails, it is anonymous.
+     */
     private fun ensureSession(callback: (String?) -> Unit) {
+        pendingSignIn?.let { it.callbacks.add(callback); return }
         val current = session
         val now = System.currentTimeMillis()
-        if (current != null && current.expires > now + 30_000) {
+        if (current != null && current.usable(now)) {
             if (current.expires < now + 7L * 86_400_000) slide(current)
             callback(null)
             return
@@ -390,52 +499,57 @@ object Cluefolk {
             return
         }
         val expected = generation
+        val identity = identityRevision
         refreshWaiters = mutableListOf(callback)
         fun finish(error: String?) {
             if (generation != expected) return
             val waiters = refreshWaiters
             refreshWaiters = null
-            pendingIdentity = null
             waiters?.forEach { it(error) }
+            if (error == null) consumePendingPush()
         }
-        val claimed = lastVerifiedExternalId
-        val source = provider
-        if (source == null && (claimed == null || listener == null)) {
-            createSession(null, claimed, expected) { finish(it) }
-            return
-        }
-        // Support stays available while the game backend cannot issue identity tokens.
-        var completed = false
-        fun anonymous() {
-            notifyError("IDENTITY_UNAVAILABLE")
-            if (generation == expected) createSession(null, claimed, expected) { finish(it) }
-        }
-        val timeout = Runnable {
-            if (!completed && generation == expected) {
-                completed = true
-                pendingIdentity = null
-                anonymous()
-            }
-        }
-        main.postDelayed(timeout, 15_000)
-        val completion = IdentityCallback { token, error ->
-            main.post {
-                if (completed || generation != expected) return@post
-                completed = true
-                main.removeCallbacks(timeout)
-                pendingIdentity = null
-                if (error != null || token.isNullOrBlank()) anonymous()
-                else createSession(token, null, expected) { failure ->
-                    if (failure == null || failure == "ACCOUNT_CHANGED") finish(failure) else anonymous()
+        fun create(identityToken: String?) {
+            createSession(identityToken, lastVerifiedExternalId, expected) { created, error ->
+                when {
+                    generation != expected -> {}
+                    identityRevision != identity -> {
+                        if (created != null) discard(created)
+                        finish("ACCOUNT_CHANGED")
+                    }
+                    created != null -> finish(install(created, replace = false, closePrevious = false))
+                    // Support stays available while the game backend cannot sign the player in.
+                    identityToken != null -> {
+                        notifyError("IDENTITY_UNAVAILABLE")
+                        create(null)
+                    }
+                    else -> finish(error)
                 }
             }
         }
-        if (source != null) {
-            source.getToken(completion)
-        } else {
-            val requestId = UUID.randomUUID().toString()
-            pendingIdentity = Pair(requestId, completion)
-            listener?.onCluefolkIdentityTokenRequired(requestId)
+        if (provider != null) identityToken { token ->
+            if (generation != expected) return@identityToken
+            if (identityRevision != identity) return@identityToken finish("ACCOUNT_CHANGED")
+            if (token == null) notifyError("IDENTITY_UNAVAILABLE")
+            create(token)
+        } else create(null)
+    }
+
+    // The identity provider's token, or null when there is no provider, it fails or it takes over 15 s.
+    private fun identityToken(callback: (String?) -> Unit) {
+        val source = provider ?: return callback(null)
+        var completed = false
+        fun complete(token: String?) {
+            if (completed) return
+            completed = true
+            callback(token)
+        }
+        val timeout = Runnable { complete(null) }
+        main.postDelayed(timeout, 15_000)
+        source.getToken { token, error ->
+            main.post {
+                main.removeCallbacks(timeout)
+                complete(token?.takeIf { error == null && it.isNotBlank() })
+            }
         }
     }
 
@@ -466,17 +580,31 @@ object Cluefolk {
         context.getSharedPreferences("cluefolk", Context.MODE_PRIVATE).edit { remove("session") }
     }
 
+    /** Opens support on its home screen. */
     @JvmStatic
-    fun open(host: Activity) = openTo(host, "home", "")
+    fun open(host: Activity) = openTo(host, BridgeMessages.navigation("home"), valid = true)
 
-    /** An empty ID opens the player's current chat. */
+    /**
+     * Opens the player's chat: the active conversation, or a new message when there is none.
+     * [category] (a category key of the project, for example "purchase") preselects the category
+     * of a new conversation and is ignored while one is active; [message] fills an empty message
+     * box. Null or empty means none. An invalid category or a message over 2000 characters is
+     * left out and reported as INVALID_ARGUMENT; the chat still opens.
+     */
     @JvmStatic
-    fun openConversation(host: Activity, conversationId: String) = openTo(host, "conversation", conversationId)
+    @JvmOverloads
+    fun openChat(host: Activity, category: String? = null, message: String? = null) {
+        val wanted = category?.ifEmpty { null }
+        val text = message?.ifEmpty { null }
+        val chosen = wanted?.takeIf(BridgeMessages::validCategory)
+        val prefill = text?.takeIf(BridgeMessages::validMessage)
+        openTo(host, BridgeMessages.navigation("chat", chosen, prefill), valid = chosen == wanted && prefill == text)
+    }
 
-    private fun openTo(host: Activity, screen: String, id: String) {
-        val target = BridgeMessages.navigation(screen, id)
+    private fun openTo(host: Activity, target: JSONObject, valid: Boolean) {
         onMain {
             if (!requireReady()) return@onMain
+            if (!valid) notifyError("INVALID_ARGUMENT")
             navigation = target
             if (supportRequestId != null) {
                 supportView?.navigate(navigation)
@@ -484,33 +612,53 @@ object Cluefolk {
             }
             val requestId = UUID.randomUUID().toString()
             supportRequestId = requestId
-            val expected = generation
             val presenter = WeakReference(host)
-            ensureSession { error ->
-                if (generation != expected || supportRequestId != requestId) return@ensureSession
-                if (error != null) {
-                    supportRequestId = null
-                    notifyError(error)
-                    return@ensureSession
+            fun present() {
+                if (supportRequestId != requestId) return
+                val expected = generation
+                ensureSession { error ->
+                    if (generation != expected || supportRequestId != requestId) return@ensureSession
+                    if (error != null) {
+                        supportRequestId = null
+                        notifyError(error)
+                        return@ensureSession
+                    }
+                    val current = presenter.get()
+                    if (current == null || current.isFinishing || current.isDestroyed) {
+                        supportRequestId = null
+                        notifyError("NO_ACTIVITY")
+                        return@ensureSession
+                    }
+                    // Retries a player ID that an earlier attempt could not deliver.
+                    syncGamePlayerId()
+                    try {
+                        // Support turns the way the game does (landscape, portrait or both)
+                        // unless the theme sets free rotation.
+                        val freeRotation = theme?.rotation == Appearance.Rotation.FREE
+                        current.startActivity(Intent(current, SupportActivity::class.java)
+                            .putExtra("cluefolkRequestId", requestId)
+                            .putExtra("cluefolkOrientation", SupportSettings.orientation(freeRotation, current.requestedOrientation)))
+                    } catch (_: RuntimeException) {
+                        supportRequestId = null
+                        notifyError("PRESENTATION_FAILED")
+                    }
                 }
-                val current = presenter.get()
-                if (current == null || current.isFinishing || current.isDestroyed) {
-                    supportRequestId = null
-                    notifyError("NO_ACTIVITY")
-                    return@ensureSession
-                }
-                // Retries a player ID that an earlier attempt could not deliver.
-                syncGamePlayerId()
-                try {
-                    // Support turns the way the game does (landscape, portrait or both)
-                    // unless the theme sets free rotation.
-                    val freeRotation = theme?.rotation == Appearance.Rotation.FREE
-                    current.startActivity(Intent(current, SupportActivity::class.java)
-                        .putExtra("cluefolkRequestId", requestId)
-                        .putExtra("cluefolkOrientation", SupportSettings.orientation(freeRotation, current.requestedOrientation)))
-                } catch (_: RuntimeException) {
-                    supportRequestId = null
-                    notifyError("PRESENTATION_FAILED")
+            }
+            // An anonymous player who is signed in to the game becomes verified before support
+            // opens; without a usable session ensureSession asks the provider itself.
+            val existing = session
+            val identity = identityRevision
+            if (provider == null || pendingSignIn != null || existing == null ||
+                !existing.usable(System.currentTimeMillis()) || existing.kind != "anonymous") present()
+            else identityToken { token ->
+                if (supportRequestId != requestId) return@identityToken
+                if (identityRevision != identity) present()
+                else if (token == null) {
+                    notifyError("IDENTITY_UNAVAILABLE")
+                    present()
+                } else signIn(token, closePrevious = false) { error ->
+                    if (error != null && error != "ACCOUNT_CHANGED") notifyError("IDENTITY_UNAVAILABLE")
+                    present()
                 }
             }
         }
@@ -671,20 +819,30 @@ object Cluefolk {
         pendingPush = null
         if (!matchesPush(pending.second)) return
         val host = pending.first.get() ?: return
-        val id = pending.second.optString("conversationId")
-        if (id.length !in 1..128) return
-        openConversation(host, id)
+        openChat(host)
     }
 
+    /** Signs the player out. Only this account's drafts and image copies are deleted from the device. */
     @JvmStatic
     fun logout() {
         onMain {
             if (!requireReady()) return@onMain
             val previous = session
+            val config = options
+            val player = previous?.playerId ?: anonymousPlayerId
+            val namespace = if (config != null && player != null) namespace(config, player) else null
             val app = context
-            storageIO.execute {
-                runCatching { SecureDrafts(app).clear() }
-                runCatching { SecureImages.open(app).clear() }
+            if (namespace != null) {
+                try {
+                    checkNotNull(storageTransfers).purge(namespace)
+                    drainAccountTransfers()
+                } catch (_: Exception) {
+                    notifyError("STORAGE_UNAVAILABLE")
+                    storageIO.execute {
+                        runCatching { SecureDrafts.open(app).clear(namespace) }
+                        runCatching { SecureImages.open(app).clear(namespace) }
+                    }
+                }
             }
             pendingPush = null
             gamePlayerId = null
@@ -884,11 +1042,11 @@ object Cluefolk {
 
     internal fun draft(id: String, content: JSONObject?, write: Boolean, callback: (JSONObject?, String?) -> Unit) {
         val namespace = accountNamespace() ?: return callback(null, "NOT_AUTHENTICATED")
-        require(id == "new" || runCatching { UUID.fromString(id) }.isSuccess)
+        require(SecureDrafts.DRAFT.matches(id))
         val serialized = content?.toString()
-        require(serialized == null || serialized.toByteArray(Charsets.UTF_8).size <= 102_400)
+        require(serialized == null || serialized.toByteArray(Charsets.UTF_8).size <= SecureDrafts.MAX_BYTES)
         accountStorage("DRAFT_STORAGE_UNAVAILABLE", callback) { app ->
-            val store = SecureDrafts(app)
+            val store = SecureDrafts.open(app)
             if (write) { store.write(namespace, id, serialized); JSONObject() }
             else JSONObject().put("content", store.read(namespace, id)?.let(::JSONObject) ?: JSONObject.NULL)
         }
@@ -910,16 +1068,63 @@ object Cluefolk {
     private fun accountNamespace(): String? {
         val config = options ?: return null
         val account = session ?: return null
-        return if (ready) config.projectId + "/" + origin(config.apiUrl) + "/" + account.playerId else null
+        return if (ready) namespace(config, account.playerId) else null
+    }
+
+    private fun namespace(config: Options, playerId: String) = config.projectId + "/" + origin(config.apiUrl) + "/" + playerId
+
+    private fun transfers(app: Application, config: Options): StorageTransfers {
+        val name = accountHash(config.projectId + "/" + origin(config.apiUrl))
+        return StorageTransfers(read = {
+            val pending = unseal(app, "cluefolk.storage-transfers", name, config, strict = true)?.getJSONArray("pending")
+            if (pending == null) emptyList() else (0 until pending.length()).map { index ->
+                val work = pending.getJSONObject(index)
+                StorageTransfer(work.getString("source"), if (work.isNull("target")) null else work.getString("target"))
+            }
+        }, write = { pending ->
+            val values = org.json.JSONArray()
+            pending.forEach { values.put(JSONObject().put("source", it.source).put("target", it.target ?: JSONObject.NULL)) }
+            seal(app, "cluefolk.storage-transfers", name, config, JSONObject().put("pending", values))
+        })
+    }
+
+    private fun finishTransfers(transfers: StorageTransfers, app: Application) {
+        transfers.finish { work ->
+            val target = work.target
+            if (target != null) {
+                SecureDrafts.open(app).move(work.source, target)
+                SecureImages.open(app).move(work.source, target)
+            } else {
+                SecureDrafts.open(app).clear(work.source)
+                SecureImages.open(app).clear(work.source)
+            }
+        }
+    }
+
+    private fun drainAccountTransfers() {
+        val transfers = storageTransfers ?: return
+        val app = context
+        storageIO.execute {
+            runCatching { finishTransfers(transfers, app) }
+        }
     }
 
     // Runs off the main thread; a result computed for a previous account is dropped.
     private fun accountStorage(failure: String, callback: (JSONObject?, String?) -> Unit, work: (Application) -> JSONObject) {
         val expected = generation
+        val account = accountData.storageRevision
         val app = context
+        val transfers = storageTransfers
         storageIO.execute {
-            val result = try { work(app) } catch (_: Exception) { null }
-            main.post { if (generation == expected) callback(result, if (result == null) failure else null) }
+            val result = try {
+                finishTransfers(checkNotNull(transfers), app)
+                work(app)
+            } catch (_: Exception) { null }
+            main.post {
+                if (generation != expected) return@post
+                if (accountData.storageRevision != account) callback(null, "ACCOUNT_CHANGED")
+                else callback(result, if (result == null) failure else null)
+            }
         }
     }
 
@@ -1017,12 +1222,14 @@ object Cluefolk {
 
     private fun reset(clearCredentials: Boolean = true) {
         generation = UUID.randomUUID().toString()
-        pendingIdentity = null
+        identityRevision = UUID.randomUUID().toString()
+        pendingSignIn = null
         val waiters = refreshWaiters
         refreshWaiters = null
         waiters?.forEach { it("ACCOUNT_CHANGED") }
         session = null
         lastVerifiedExternalId = null
+        anonymousPlayerId = null
         sliding = false
         unreadRefreshing = false
         gamePlayerIdSending = false
@@ -1032,10 +1239,7 @@ object Cluefolk {
         if (unreadCount != null) notifyUnreadChanged(0)
         unreadCount = null
         unreadObservedAt = null
-        conversationContext = JSONObject()
-        attributeValues = JSONObject()
-        attributeUnset.clear()
-        attributeBatch = null
+        accountData.reset()
         attributeScheduled = false
         attributeSending = false
         closeSupport()
@@ -1182,7 +1386,7 @@ object Cluefolk {
         check(editor.commit())
     }
 
-    private fun unseal(app: Context, file: String, name: String, config: Options): JSONObject? =
+    private fun unseal(app: Context, file: String, name: String, config: Options, strict: Boolean = false): JSONObject? =
         try {
             app.getSharedPreferences(file, Context.MODE_PRIVATE).getString(name, null)?.let {
                 val bytes = Base64.decode(it, Base64.NO_WRAP)
@@ -1191,7 +1395,8 @@ object Cluefolk {
                 cipher.updateAAD(binding(config))
                 JSONObject(String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8))
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if (strict) throw error
             null
         }
 

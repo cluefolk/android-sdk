@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 — 2026-12-09
+
+- `Cluefolk.openChat(activity, category, message)` replaces `openConversation`: it opens the player's chat (the active conversation, or a new message) with an optional preselected category and a prefilled message. `open(activity)` still opens the home screen, and a tapped notification opens the chat.
+- Links in the team's replies open in the browser, outside the game; only `http` and `https` links are opened.
+- `loginWithIdentity` keeps the current session until the new one is ready, so a failure leaves it as it was, and completes without a request when the player is already signed in as the token's `sub`.
+- The identity provider is asked once when support opens for an anonymous player. Without a provider the SDK no longer waits 15 seconds for a token; `onCluefolkIdentityTokenRequired` and `completeIdentityToken` are removed.
+- When the anonymous history merges into the signed-in account, drafts and image previews on the device move with it. `logout()` deletes only the signed-out account's local data.
+- Conversation statuses are `new`, `active`, `awaiting_confirmation` and `resolved` (bridge protocol 3).
+- Unity: `UnityBridge.openChat(category, message)` replaces `openConversation`.
+- Recover local data transfers using device-bound server receipts, and discard pending replies from a previous player after a switch.
+- Restore Android builds on Unity 2022.3 with Kotlin 1.8 metadata and compatible AndroidX dependencies.
+
 ## 0.3.2 — 2026-11-03
 
 - Validate appearance values and embedded images before parsing or WebView decoding; reject excessive dimensions and pixel counts.

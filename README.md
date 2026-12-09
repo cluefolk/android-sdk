@@ -18,11 +18,13 @@ The SDK is on Maven Central, which new Android projects already list in their re
 
 ```kotlin
 dependencies {
-    implementation("com.cluefolk:android-sdk:0.3.2")
+    implementation("com.cluefolk:android-sdk:0.4.0")
 }
 ```
 
 It brings AndroidX Activity, Core and WebKit. R8/ProGuard rules ship inside the AAR.
+
+Build the SDK from source with JDK 17. The AAR targets Java 8 bytecode and Kotlin 1.8 metadata. The published dependencies also support the Android toolchain bundled with Unity 2022.3, which runs Gradle 7.5.1 and AGP 7.4.2 on JDK 11.
 
 ## Quick start
 
@@ -38,14 +40,19 @@ class GameApplication : Application() {
 }
 ```
 
-`initialize` returns at once and loads saved credentials in the background. When it is done, `Cluefolk.isReady()` is `true` and the listener receives `onCluefolkReady()`. Then a support button opens the chat:
+`initialize` returns at once and loads saved credentials in the background. When it is done, `Cluefolk.isReady()` is `true` and the listener receives `onCluefolkReady()`. Then a support button opens support:
 
 ```kotlin
-Cluefolk.open(activity)                 // The support home screen.
-Cluefolk.openConversation(activity, "") // Straight to the player's current chat.
+Cluefolk.open(activity)     // The support home screen.
+Cluefolk.openChat(activity) // Straight to the player's chat.
+
+// From a purchase screen: the category is preselected and the message box filled in.
+Cluefolk.openChat(activity, category = "purchase", message = "I didn't get my gems")
 ```
 
-From Java: `Cluefolk.initialize(application, new Cluefolk.Options("YOUR_PROJECT_ID"));` and `Cluefolk.open(activity);`.
+The chat shows the player's active conversation, or a new message when there is none. `category` is a category key from **Settings → Conversations** and only applies to a new conversation; `message` fills the message box only when it is empty. Both are optional (`null` or `""` means none). An invalid category or a message over 2000 characters is left out, the chat still opens and the listener receives `INVALID_ARGUMENT`.
+
+From Java: `Cluefolk.initialize(application, new Cluefolk.Options("YOUR_PROJECT_ID"));`, `Cluefolk.open(activity);` and `Cluefolk.openChat(activity, "purchase", null);`.
 
 Callbacks always arrive on the main thread; other methods can be called from any thread. Before the SDK is ready, operations fail with `NOT_READY`; the listener and identity provider can be set earlier.
 
@@ -73,7 +80,8 @@ Cluefolk.loginWithIdentity(identityToken) { error ->
     // A support error must not fail the game login.
 }
 
-// Optional: let the SDK ask your backend for a fresh token when it needs a new session.
+// Optional: let the SDK ask your backend for a token when support opens for an anonymous player
+// or a new session is needed.
 Cluefolk.setIdentityTokenProvider { callback ->
     game.fetchCluefolkIdentity { token, error -> callback.complete(token, error) }
 }
@@ -82,7 +90,15 @@ Cluefolk.setIdentityTokenProvider { callback ->
 Cluefolk.logout()
 ```
 
-Sessions last 30 days and extend with use. If your backend cannot provide a token, support still opens anonymously and the listener receives the non-fatal `IDENTITY_UNAVAILABLE`. If the project requires sign-in, anonymous sessions fail with `IDENTITY_REQUIRED`.
+`loginWithIdentity` keeps the current session until the new one is ready, so a failed sign-in leaves support as it was. Calling it again for the player who is already signed in (the token's `sub`) completes at once without a request.
+
+If automatic session recovery selects a different player without a confirmed merge, an already-open support screen closes. Reopen support for the new player; drafts and image responses from the previous player are rejected.
+
+With a provider, `open` and `openChat` ask it once for a token while the player is anonymous, then open verified; if it returns an error (for example, the player has not signed in to the game) or does not answer within 15 seconds, support opens anonymously and the listener receives the non-fatal `IDENTITY_UNAVAILABLE`. Without a provider the SDK never waits for a token.
+
+When the anonymous history moves to the account, the player's unsent drafts and image previews on the device move with it. Sessions last 30 days and extend with use. If the project requires sign-in, anonymous sessions fail with `IDENTITY_REQUIRED`.
+
+SDK 0.4.0 requires the server's `GET /v1/sdk/sessions/merges` API. A new verified session reads its durable, device-scoped merge receipts before replacing credentials, then journals local moves. Lost login responses and failed history preloads can be retried without losing the sources. Deploy the matching server schema/API before distributing the SDK.
 
 ## Context for the support team
 
@@ -116,7 +132,7 @@ override fun onMessageReceived(message: RemoteMessage) {
     // Your own notifications…
 }
 
-// When the player taps the notification, pass the notification data from the Intent:
+// When the player taps the notification, pass the notification data from the Intent; the chat opens:
 val data = intent.extras?.let { extras -> extras.keySet().associateWith { extras.getString(it).orEmpty() } }.orEmpty()
 Cluefolk.openFromPush(activity, data)
 ```
@@ -127,16 +143,16 @@ See [Push notifications](https://cluefolk.com/guide/en/#push) for the server sid
 
 ## Events and errors
 
-`Cluefolk.EventListener` receives `onCluefolkReady`, `onCluefolkOpened`, `onCluefolkClosed`, `onCluefolkUnreadChanged(count)`, `onCluefolkIdentityTokenRequired(requestId)`, `onCluefolkConversationCreated`, `onCluefolkConversationStatusChanged`, `onCluefolkMessageSent` and `onCluefolkError(code)`. Answer `onCluefolkIdentityTokenRequired` with `Cluefolk.completeIdentityToken(requestId, token, error)` if you do not use a provider.
+`Cluefolk.EventListener` receives `onCluefolkReady`, `onCluefolkOpened`, `onCluefolkClosed`, `onCluefolkUnreadChanged(count)`, `onCluefolkConversationCreated(conversationId)`, `onCluefolkConversationStatusChanged(conversationId, status)`, `onCluefolkMessageSent(conversationId, messageId)` and `onCluefolkError(code)`. A conversation's status is `new`, `active`, `awaiting_confirmation` (the team asked the player to confirm it is solved) or `resolved`.
 
 ## Privacy and security
 
-- HTTPS only. The support page runs from the SDK's own assets with a strict Content Security Policy; unknown navigation and bridge commands are refused.
-- Session and install secret are encrypted with an Android Keystore key. Images the player sent are kept on the device as encrypted previews, outside backups; `logout()` deletes them.
+- HTTPS only. The support page runs from the SDK's own assets with a strict Content Security Policy; unknown navigation and bridge commands are refused. Links in the team's replies open outside the game in the browser, and only `http` and `https` links open.
+- Session and install secret are encrypted with an Android Keystore key. Drafts and images the player sent are kept on the device encrypted, images outside backups; `logout()` deletes those of the signed-out account.
 - The SDK never stores game access tokens or signing keys.
 
 ## More
 
 - [Cluefolk guide: integrating the game client](https://cluefolk.com/guide/en/#client-integration)
-- [Game server contract](https://cluefolk.com/game-integration.md)
+- [Game server contract](https://cluefolk.com/guide/en/#server-integration)
 - [Changelog](CHANGELOG.md) · [License: MIT](LICENSE)

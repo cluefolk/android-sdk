@@ -8,7 +8,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
-import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -17,8 +16,9 @@ import javax.crypto.spec.GCMParameterSpec
 // The player's own previews of images they sent: the server never returns images to
 // players. Called only on the SDK's storage I/O executor. Every file is a 12-byte IV
 // followed by AES-GCM ciphertext and its 128-bit tag, with the game account and the
-// attachment ID as AAD, so a file cannot be read under another account or ID. The files
-// live in no-backup storage, never in WebView storage.
+// attachment ID as AAD, so a file cannot be read under another account or ID. A file is
+// named after a hash of its account and the attachment ID, so one account's copies can be
+// moved or cleared alone. The files live in no-backup storage, never in WebView storage.
 internal class SecureImages(
     private val directory: File,
     private val key: () -> SecretKey,
@@ -44,7 +44,36 @@ internal class SecureImages(
     }
 
     fun write(namespace: String, id: String, jpeg: ByteArray) {
+        evict(store(namespace, id, jpeg, clock()))
+    }
+
+    /**
+     * Re-keys every copy of [from] to [to] (an anonymous player merged into a verified one),
+     * keeping their age. Unreadable copies are dropped; a key failure throws and leaves the
+     * remaining copies where they are.
+     */
+    fun move(from: String, to: String) {
+        if (from == to) return
+        val prefix = accountHash(from) + "."
+        val files = directory.listFiles()?.filter { NAME.matches(it.name) && it.name.startsWith(prefix) } ?: return
+        for (file in files) {
+            val id = file.name.removePrefix(prefix)
+            val modified = file.lastModified()
+            read(from, id)?.let { store(to, id, it, modified) }
+            file.delete()
+        }
+    }
+
+    /** Deletes the copies of one game account; other accounts keep theirs. */
+    fun clear(namespace: String) {
+        val prefix = accountHash(namespace) + "."
+        val remaining = directory.listFiles()?.filter { it.name.startsWith(prefix) }?.filterNot { it.delete() }
+        check(remaining.isNullOrEmpty())
+    }
+
+    private fun store(namespace: String, id: String, jpeg: ByteArray, modified: Long): File {
         require(isJpeg(jpeg))
+        val target = File(directory, name(namespace, id))
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
         cipher.updateAAD(binding(namespace, id))
@@ -52,7 +81,6 @@ internal class SecureImages(
         val iv = cipher.iv
         check(iv.size == IV_SIZE && sealed.size == jpeg.size + TAG_SIZE)
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw IOException("No image directory")
-        val target = File(directory, name(namespace, id))
         val temp = File(directory, target.name + ".tmp")
         try {
             FileOutputStream(temp).use { output ->
@@ -64,13 +92,8 @@ internal class SecureImages(
         } finally {
             temp.delete()
         }
-        target.setLastModified(clock())
-        evict(target)
-    }
-
-    fun clear() {
-        val remaining = directory.listFiles()?.filterNot { it.deleteRecursively() }
-        check(remaining.isNullOrEmpty())
+        target.setLastModified(modified)
+        return target
     }
 
     // Keeps the newest copies by modification time, the one just written always among them.
@@ -88,8 +111,10 @@ internal class SecureImages(
 
     private fun binding(namespace: String, id: String) = "$namespace/$id".toByteArray(Charsets.UTF_8)
 
-    private fun name(namespace: String, id: String): String =
-        MessageDigest.getInstance("SHA-256").digest(binding(namespace, id)).joinToString("") { "%02x".format(it) }
+    private fun name(namespace: String, id: String): String {
+        require(BridgeMessages.IMAGE_ID.matches(id))
+        return accountHash(namespace) + "." + id
+    }
 
     companion object {
         const val LIMIT = 200
@@ -98,7 +123,7 @@ internal class SecureImages(
         private const val TAG_SIZE = 16
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val ALIAS = "cluefolk.images"
-        private val NAME = Regex("[0-9a-f]{64}")
+        private val NAME = Regex("[0-9a-f]{64}\\." + BridgeMessages.IMAGE_ID.pattern)
 
         fun open(context: Context) = SecureImages(File(context.noBackupFilesDir, "cluefolk-images"), ::keystoreKey)
 

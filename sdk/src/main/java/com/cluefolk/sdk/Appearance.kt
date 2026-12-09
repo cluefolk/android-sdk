@@ -46,8 +46,8 @@ class Appearance internal constructor(internal val json: String, internal val ro
             require(version is Double && version == 2.0) { "Appearance version 2 is required" }
             root.keys(setOf("version", "title", "mode", "colors", "blocks"), setOf("rotation"))
             title = root.string("title")
-            mode = root.choice("mode", Mode.entries)
-            rotation = if (root.has("rotation")) root.choice("rotation", Rotation.entries) else Rotation.GAME
+            mode = root.choice("mode", Mode.values().asList())
+            rotation = if (root.has("rotation")) root.choice("rotation", Rotation.values().asList()) else Rotation.GAME
             val colors = root.child("colors")
             colors.keys(setOf("light", "dark"))
             light = Palette.read(colors.child("light"))
@@ -117,8 +117,8 @@ class Appearance internal constructor(internal val json: String, internal val ro
             val root = Fields("overrides", parsed)
             root.keys(emptySet(), setOf("title", "mode", "rotation", "colors", WELCOME, TOPICS, CONTACT))
             if (root.has("title")) title(root.string("title"))
-            if (root.has("mode")) mode(root.choice("mode", Mode.entries))
-            if (root.has("rotation")) rotation(root.choice("rotation", Rotation.entries))
+            if (root.has("mode")) mode(root.choice("mode", Mode.values().asList()))
+            if (root.has("rotation")) rotation(root.choice("rotation", Rotation.values().asList()))
             if (root.has("colors")) {
                 val colors = root.child("colors")
                 colors.keys(emptySet(), setOf("light", "dark"))

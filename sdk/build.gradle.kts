@@ -1,16 +1,15 @@
 import com.vanniktech.maven.publish.AndroidSingleVariantLibrary
-import com.vanniktech.maven.publish.JavadocJar
-import com.vanniktech.maven.publish.SourcesJar
 
 plugins {
     id("com.android.library")
+    id("org.jetbrains.kotlin.android")
     id("com.vanniktech.maven.publish")
 }
 group = "com.cluefolk"
-version = "0.3.2"
+version = "0.4.0"
 android {
     namespace = "com.cluefolk.sdk"
-    compileSdk { version = release(37) { minorApiLevel = 0 } }
+    compileSdk = 34
     defaultConfig {
         minSdk = 24
         consumerProguardFiles("consumer-rules.pro")
@@ -24,19 +23,33 @@ android {
     // AndroidX versions are pinned on purpose (see dependencies), not stale.
     lint { warningsAsErrors = true; abortOnError = true; disable += "GradleDependency" }
 }
-// Java 8 bytecode keeps older game toolchains working; javac 21+ only warns about it.
+// Keep the APK bytecode and Kotlin metadata readable by Unity 2022.3's
+// D8, R8 and lint. Java 8 is also the SDK's public JVM target.
 tasks.withType<JavaCompile>().configureEach { options.compilerArgs.add("-Xlint:-options") }
-kotlin { compilerOptions { allWarningsAsErrors.set(true); jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8) } }
-// The newest AndroidX releases need AGP 8.9 and compileSdk 36, and WebKit 1.14+ is
-// Java 11 bytecode that AGP 7.4's D8 cannot dex. These versions keep the SDK
-// buildable from Unity 2022.3 (AGP 7.4) with compileSdk 34; the SDK needs only
-// WebViewAssetLoader and web message listeners from WebKit.
-dependencies { implementation("androidx.activity:activity:1.9.3"); implementation("androidx.core:core-ktx:1.13.1"); implementation("androidx.webkit:webkit:1.12.1"); testImplementation("junit:junit:4.13.2"); testImplementation("org.json:json:20260814") }
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8)
+        languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_1_8)
+        apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_1_8)
+    }
+}
+dependencies {
+    // Older AndroidX artifacts still request jdk7/jdk8. Publishing the aligned
+    // Kotlin 1.8 dependency avoids duplicate classes in older Gradle consumers.
+    api("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22")
+    // These AndroidX versions have lint checks compatible with Unity's JDK 11.
+    implementation("androidx.activity:activity:1.7.2")
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("androidx.webkit:webkit:1.11.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20260814")
+}
 
 // Released to Maven Central as com.cluefolk:android-sdk. Central requires signed
 // artifacts; without a signing key (local builds, publishToMavenLocal) they stay unsigned.
 mavenPublishing {
-    configure(AndroidSingleVariantLibrary(javadocJar = JavadocJar.Empty(), sourcesJar = SourcesJar.Sources(), variant = "release"))
+    configure(AndroidSingleVariantLibrary(variant = "release", sourcesJar = true, publishJavadocJar = true))
     coordinates("com.cluefolk", "android-sdk", version.toString())
     publishToMavenCentral()
     if (providers.gradleProperty("signingInMemoryKey").isPresent || providers.gradleProperty("signing.keyId").isPresent) signAllPublications()

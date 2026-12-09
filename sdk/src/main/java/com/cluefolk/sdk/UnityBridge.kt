@@ -9,7 +9,7 @@ import java.util.UUID
 /**
  * Unity uses the same Android SDK; this adapter has no WebView implementation. An identity
  * provider is registered only after C# SetIdentityTokenProvider, so games without one start
- * anonymously; both provider requests and identityTokenRequired events are answered by C#.
+ * anonymously; its identityTokenRequired requests are answered by C# completeIdentity.
  */
 object UnityBridge {
     private const val IDENTITY_TIMEOUT_MS = 15_000L
@@ -72,9 +72,6 @@ object UnityBridge {
                     override fun onCluefolkUnreadChanged(count: Int) {
                         send("unreadChanged", payload = JSONObject().put("count", count).toString())
                     }
-                    override fun onCluefolkIdentityTokenRequired(requestId: String) {
-                        send("identityTokenRequired", requestId)
-                    }
                     override fun onCluefolkConversationCreated(conversationId: String) {
                         send("conversationCreated", payload = JSONObject().put("conversationId", conversationId).toString())
                     }
@@ -126,12 +123,9 @@ object UnityBridge {
     @JvmStatic
     fun completeIdentity(requestId: String, token: String, error: String) {
         main.post {
-            val request = identityRequests.remove(requestId)
-            if (request != null) {
-                main.removeCallbacks(request.timeout)
-                request.callback.complete(token.ifEmpty { null }, error.ifEmpty { null })
-            }
-            else Cluefolk.completeIdentityToken(requestId, token, error)
+            val request = identityRequests.remove(requestId) ?: return@post
+            main.removeCallbacks(request.timeout)
+            request.callback.complete(token.ifEmpty { null }, error.ifEmpty { null })
         }
     }
 
@@ -147,8 +141,11 @@ object UnityBridge {
     @JvmStatic
     fun playerId(value: String) { Cluefolk.setPlayerId(value) }
 
+    /** C# OpenChat: an empty [category] or [message] means none. */
     @JvmStatic
-    fun openConversation(id: String) { main.post { Cluefolk.openConversation(host(), id) } }
+    fun openChat(category: String, message: String) {
+        main.post { Cluefolk.openChat(host(), category.ifEmpty { null }, message.ifEmpty { null }) }
+    }
 
     @JvmStatic
     fun handlePush(json: String, opened: Boolean): Boolean {

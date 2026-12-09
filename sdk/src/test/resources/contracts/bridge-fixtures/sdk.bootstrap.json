@@ -1,6 +1,6 @@
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "sdk.bootstrap",
   "payload": {
@@ -17,8 +17,9 @@
     "logo": null,
     "language": "en-US",
     "navigation": {
-      "screen": "conversation",
-      "id": ""
+      "screen": "chat",
+      "category": "purchase",
+      "message": "I didn't get my gems"
     },
     "unreadCount": 0,
     "eventCursor": "12345:0",

@@ -243,8 +243,8 @@ class AppearanceTest {
         fails("Missing key \"appearance.colors.dark.text\"") {
             Appearance.Builder(JSONObject(AppearanceDefaults.JSON).apply { getJSONObject("colors").getJSONObject("dark").remove("text") }.toString())
         }
-        fails("Missing key \"appearance.blocks[2].items\"") {
-            Appearance.Builder(JSONObject(AppearanceDefaults.JSON).apply { getJSONArray("blocks").getJSONObject(2).remove("items") }.toString())
+        fails("Missing key \"appearance.blocks[0].items\"") {
+            Appearance.Builder(JSONObject(AppearanceDefaults.JSON).apply { getJSONArray("blocks").getJSONObject(0).remove("items") }.toString())
         }
         fails("Missing key \"appearance.blocks[1].items[0].icon\"") {
             Appearance.Builder(JSONObject(AppearanceDefaults.JSON).apply {
