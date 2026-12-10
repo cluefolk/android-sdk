@@ -130,7 +130,7 @@ object Cluefolk {
     private var unreadRefreshing = false
     private var unreadCount: Int? = null
     private var unreadObservedAt: Long? = null
-    private var historyPages = emptyList<JSONObject>()
+    private var initialHistory: JSONObject? = null
     private var historySyncId = UUID.randomUUID().toString()
     private var eventCursor: String? = null
     private var pendingPush: Pair<WeakReference<Activity>, JSONObject>? = null
@@ -166,19 +166,8 @@ object Cluefolk {
     private var theme: Appearance? = null
     private var logo: String? = null
     private val accountData = AccountData()
-    private var conversationContext: JSONObject
-        get() = accountData.context
-        set(value) { accountData.context = value }
     private var listener: EventListener? = null
-    private var attributeValues: JSONObject
-        get() = accountData.attributes
-        set(value) { accountData.attributes = value }
-    private val attributeUnset: MutableSet<String>
-        get() = accountData.unset
     private var attributeSending = false
-    private var attributeBatch: Pair<String, JSONObject>?
-        get() = accountData.batch
-        set(value) { accountData.batch = value }
     private var attributeRevision = 0L
     private var attributeScheduled = false
 
@@ -187,26 +176,39 @@ object Cluefolk {
         checkMain()
         check(options == null) { "Cluefolk is already initialized" }
         require(trusted(config.apiUrl) && config.projectId.isNotBlank()) { "An HTTPS API origin is required" }
-        val application = app.applicationContext as Application
-        context = application
-        options = config
-        storageTransfers = transfers(application, config)
+        val application = requireNotNull(app.applicationContext as? Application)
+        val sessionTransfers = transfers(application, config)
         val packageInfo = application.packageManager.getPackageInfo(application.packageName, 0)
-        metadata = JSONObject()
+        val startupMetadata = JSONObject()
             .put("platform", "android").put("sdkVersion", VERSION).put("language", language)
             .put("osVersion", Build.VERSION.RELEASE.take(128))
             .put("deviceModel", (Build.MANUFACTURER + " " + Build.MODEL).take(256))
             .put("appVersion", packageInfo.versionName.orEmpty().take(128))
             .put("appBuild", if (Build.VERSION.SDK_INT >= 28) packageInfo.longVersionCode.toString() else JSONObject.NULL)
-        if (app is Activity && app.window?.decorView?.isAttachedToWindow == true) foregroundActivities = 1
+        val activityStarted = app is Activity && app.window?.decorView?.isAttachedToWindow == true
         application.registerActivityLifecycleCallbacks(lifecycle)
+        context = application
+        options = config
+        storageTransfers = sessionTransfers
+        metadata = startupMetadata
+        foregroundActivities = if (activityStarted) 1 else 0
         val expected = lifetime
         network.execute {
             val saved = unseal(application, "cluefolk", "session", config)
                 ?.let { runCatching { Session.parse(it, it.getLong("expires")) }.getOrNull() }
             val stored = saved?.takeIf { it.expires > System.currentTimeMillis() }
             val verified = unseal(application, "cluefolk", "verified", config)?.optString("externalUserId")
-            val secret = loadInstallSecret(application, config)
+            val secret = try {
+                loadInstallSecret(application, config)
+            } catch (_: Exception) {
+                main.post {
+                    if (lifetime != expected) return@post
+                    val observer = listener
+                    shutdown()
+                    observer?.onCluefolkError("INITIALIZATION_FAILED")
+                }
+                return@execute
+            }
             val icon = gameIcon(application, config.logoResource)
             main.post {
                 if (lifetime != expected) return@post
@@ -311,9 +313,12 @@ object Cluefolk {
             val latest = pendingSignIn === attempt
             if (latest) pendingSignIn = null
             val result = when {
-                created == null -> error
                 // A later sign-in or a logout came first.
-                !latest || generation != expected -> "ACCOUNT_CHANGED".also { discard(created) }
+                !latest || generation != expected -> {
+                    if (created != null) discard(created)
+                    "ACCOUNT_CHANGED"
+                }
+                created == null -> error
                 else -> install(created, replace = true, closePrevious = closePrevious)
             }
             attempt.callbacks.forEach { it(result) }
@@ -321,14 +326,21 @@ object Cluefolk {
         }
     }
 
-    /** A new session with its first history pages, not in use yet. */
-    private class Created(val session: Session, val response: JSONObject, val unread: Int, val history: List<JSONObject>, val mergeSources: List<String>)
+    /** A new session, pending installation. */
+    private class Created(
+        val configuration: Options,
+        val session: Session,
+        val unread: Int,
+        val history: JSONObject?,
+        val cursor: String?,
+        val mergeSources: List<String>,
+    )
 
     /**
      * POST /sessions with [identityToken], otherwise /sessions/anonymous; both carry the install secret.
      * An anonymous session claims the game's player ID, else [claimed] (the last verified external ID).
-     * The first history pages load before [callback]; a session that fails on the way or arrives
-     * after an account change is logged out again.
+     * Read the durable merge receipts before [callback]. A session that cannot be installed or
+     * arrives after an account change is logged out again.
      */
     private fun createSession(identityToken: String?, claimed: String?, expected: String, callback: (Created?, String?) -> Unit) {
         val config = options ?: return callback(null, "NOT_INITIALIZED")
@@ -336,10 +348,11 @@ object Cluefolk {
         val body = JSONObject().put("projectId", config.projectId).put("installSecret", secret)
         if (identityToken != null) body.put("identityToken", identityToken)
         else (gamePlayerId ?: claimed)?.takeIf { it.isNotEmpty() }?.let { body.put("claimedExternalId", it) }
-        request(if (identityToken != null) "/sessions" else "/sessions/anonymous", body = body) { result, error ->
+        val path = if (identityToken != null) "/sessions" else "/sessions/anonymous"
+        request(path, body = body, configuration = config) { result, error ->
             val token = result?.optString("sessionToken")?.takeIf { error == null && it.isNotEmpty() }
             fun fail(code: String) {
-                if (token != null) request("/sessions/logout", token = token) { _, _ -> }
+                if (token != null) revoke(token, config)
                 callback(null, code)
             }
             if (generation != expected) return@request fail("ACCOUNT_CHANGED")
@@ -349,22 +362,25 @@ object Cluefolk {
             val unread: Int
             try {
                 stored = Session.parse(result, Timestamps.parseRfc3339(result.getString("sessionExpiresAt")))
-                unread = result.getInt("unreadCount")
+                unread = parseUnreadCount(result.opt("unreadCount"))
             } catch (_: Exception) {
                 return@request fail("INVALID_RESPONSE")
             }
-            loadLocalMerges(stored, expected) { sources, mergeError ->
+            loadLocalMerges(stored, config, expected) { sources, mergeError ->
                 if (mergeError != null) return@loadLocalMerges fail(mergeError)
-                loadInitialHistory(result.optJSONObject("history"), stored.token, expected) { pages, failure ->
-                    if (failure != null) fail(failure)
-                    else callback(Created(stored, result, unread, pages, sources), null)
-                }
+                val history = completeHistory(result.optJSONObject("history"))
+                val cursor = BridgeMessages.eventCursor(result.opt("eventCursor"))
+                callback(Created(config, stored, unread, history, cursor, sources), null)
             }
         }
     }
 
     private fun discard(created: Created) {
-        request("/sessions/logout", token = created.session.token) { _, _ -> }
+        revoke(created.session.token, created.configuration)
+    }
+
+    private fun revoke(token: String, configuration: Options) {
+        request("/sessions/logout", token = token, configuration = configuration) { _, _ -> }
     }
 
     /**
@@ -373,7 +389,11 @@ object Cluefolk {
      * an error code when the session cannot be stored; the previous one then stays.
      */
     private fun install(created: Created, replace: Boolean, closePrevious: Boolean): String? {
-        val config = options ?: return "NOT_INITIALIZED"
+        val config = created.configuration
+        if (options !== config) {
+            discard(created)
+            return "ACCOUNT_CHANGED"
+        }
         val stored = created.session
         val previous = session
         try {
@@ -393,7 +413,6 @@ object Cluefolk {
         }
         var waiters: List<(String?) -> Unit>? = null
         if (replace) {
-            if (closePrevious) closeSupport()
             generation = UUID.randomUUID().toString()
             waiters = refreshWaiters
             refreshWaiters = null
@@ -402,14 +421,16 @@ object Cluefolk {
             gamePlayerIdSending = false
             attributeScheduled = false
             attributeSending = false
-            if (previous != null && previous.token != stored.token) request("/sessions/logout", token = previous.token) { _, _ -> }
+            if (previous != null && previous.token != stored.token) revoke(previous.token, config)
         }
         // Every adoption, including automatic renewal and recovery after 401,
         // checks the owner before any buffered values can use the new token.
         val continuingAccount = accountData.adopt(stored, created.mergeSources)
         // An existing WebView holds account-bound caches. A different player
         // starts with a fresh view, including after implicit session recovery.
-        val previousView = supportView?.takeIf { !continuingAccount }
+        val requestToClose = supportRequestId?.takeIf {
+            (replace && closePrevious) || (!continuingAccount && supportView != null)
+        }
         session = stored
         if (stored.kind == "verified") lastVerifiedExternalId = stored.externalUserId
         if (stored.kind == "anonymous") anonymousPlayerId = stored.playerId
@@ -417,24 +438,30 @@ object Cluefolk {
             anonymousPlayerId = null
         }
         drainAccountTransfers()
-        historyPages = created.history
+        initialHistory = created.history
         historySyncId = UUID.randomUUID().toString()
-        eventCursor = BridgeMessages.eventCursor(created.response.opt("eventCursor"))
+        eventCursor = created.cursor
         scheduleAttributes()
         syncGamePlayerId()
+        val installedGeneration = generation
+        // A game listener can call back into the SDK, so publish events after installing the session.
         notifyUnreadChanged(created.unread)
+        if (requestToClose != null && supportRequestId == requestToClose) closeSupport()
         waiters?.forEach { it("ACCOUNT_CHANGED") }
-        if (previousView != null && supportView === previousView) closeSupport()
-        return null
+        return if (generation == installedGeneration) null else "ACCOUNT_CHANGED"
     }
 
-    /** Repeatable after a lost login response or failed history preload. */
-    private fun loadLocalMerges(account: Session, expected: String, completion: (List<String>, String?) -> Unit) {
+    /** Repeatable after a lost login response or a failed local storage update. */
+    private fun loadLocalMerges(
+        account: Session, configuration: Options, expected: String,
+        completion: (List<String>, String?) -> Unit,
+    ) {
         if (account.kind != "verified") return completion(emptyList(), null)
         val sources = mutableSetOf<String>()
         val cursors = mutableSetOf<String>()
         fun page(cursor: String) {
-            request("/sessions/merges" + if (cursor.isEmpty()) "" else "?cursor=" + Uri.encode(cursor), "GET", account.token) { result, error ->
+            val path = "/sessions/merges" + if (cursor.isEmpty()) "" else "?cursor=" + Uri.encode(cursor)
+            request(path, "GET", account.token, configuration = configuration) { result, error ->
                 if (generation != expected) return@request completion(emptyList(), "ACCOUNT_CHANGED")
                 if (error != null || result == null) return@request completion(emptyList(), error ?: "INVALID_RESPONSE")
                 val data = runCatching { LocalMergePage(result).also {
@@ -447,49 +474,25 @@ object Cluefolk {
         page("")
     }
 
-    private fun loadInitialHistory(
-        first: JSONObject?, token: String, expected: String,
-        completion: (List<JSONObject>, String?) -> Unit,
-    ) {
-        if (first == null) { completion(emptyList(), null); return }
-        val pages = mutableListOf<JSONObject>()
-        val cursors = mutableSetOf<String>()
-        fun append(page: JSONObject) {
-            if (generation != expected) { completion(emptyList(), "ACCOUNT_CHANGED"); return }
-            val next: String
-            try {
-                page.getJSONArray("conversations")
-                page.getJSONArray("messages")
-                next = page.getString("nextCursor")
-                require(next.length <= 1024 && (next.isEmpty() || cursors.add(next)))
-            } catch (_: Exception) {
-                completion(emptyList(), "INVALID_HISTORY_RESPONSE")
-                return
-            }
-            pages.add(page)
-            if (next.isEmpty()) { completion(pages, null); return }
-            request("/history?cursor=" + Uri.encode(next), "GET", token) { result, error ->
-                if (error != null || result == null) completion(emptyList(), error ?: "INVALID_HISTORY_RESPONSE")
-                else append(result)
-            }
-        }
-        append(first)
-    }
-
     internal fun historyPage(syncId: String, index: Int): JSONObject {
-        require(syncId == historySyncId && index in historyPages.indices)
-        return historyPages[index]
+        require(syncId == historySyncId && index == 0)
+        return requireNotNull(initialHistory)
     }
 
     /**
      * Calls back once a usable session exists. A new one is verified with a token from the
      * identity provider when one is set; otherwise, or when that fails, it is anonymous.
+     * Presentation waits for a pending sign-in. Reads may use the current session until it commits.
      */
-    private fun ensureSession(callback: (String?) -> Unit) {
-        pendingSignIn?.let { it.callbacks.add(callback); return }
-        val current = session
+    private fun ensureSession(waitForSignIn: Boolean = false, callback: (String?) -> Unit) {
         val now = System.currentTimeMillis()
-        if (current != null && current.usable(now)) {
+        val current = session?.takeIf { it.usable(now) }
+        val signIn = pendingSignIn
+        if (signIn != null && (waitForSignIn || current == null)) {
+            signIn.callbacks.add(callback)
+            return
+        }
+        if (current != null) {
             if (current.expires < now + 7L * 86_400_000) slide(current)
             callback(null)
             return
@@ -545,20 +548,26 @@ object Cluefolk {
         }
         val timeout = Runnable { complete(null) }
         main.postDelayed(timeout, 15_000)
-        source.getToken { token, error ->
+        val answer = IdentityCallback { token, error ->
             main.post {
                 main.removeCallbacks(timeout)
-                complete(token?.takeIf { error == null && it.isNotBlank() })
+                complete(token?.takeIf { provider === source && error == null && it.isNotBlank() })
             }
+        }
+        try {
+            source.getToken(answer)
+        } catch (_: Exception) {
+            answer.complete(null, "IDENTITY_PROVIDER_FAILED")
         }
     }
 
     /** Native sessions slide to 30 days; the refresh runs in the background during the last week. */
     private fun slide(current: Session) {
         if (sliding) return
+        val config = options ?: return
         sliding = true
         val expected = generation
-        request("/sessions/refresh", token = current.token) { result, error ->
+        request("/sessions/refresh", token = current.token, configuration = config) { result, error ->
             if (generation != expected) return@request
             sliding = false
             if (session?.token != current.token) return@request
@@ -616,7 +625,7 @@ object Cluefolk {
             fun present() {
                 if (supportRequestId != requestId) return
                 val expected = generation
-                ensureSession { error ->
+                ensureSession(waitForSignIn = true) { error ->
                     if (generation != expected || supportRequestId != requestId) return@ensureSession
                     if (error != null) {
                         supportRequestId = null
@@ -748,10 +757,12 @@ object Cluefolk {
     private fun syncGamePlayerId() {
         val value = gamePlayerId ?: return
         val current = session ?: return
+        val config = options ?: return
         if (!ready || gamePlayerIdSending || current.kind != "anonymous" || current.claimedExternalId == value) return
         val expected = generation
         gamePlayerIdSending = true
-        request("/players/me", "PATCH", current.token, JSONObject().put("claimedExternalId", value)) { result, error ->
+        val body = JSONObject().put("claimedExternalId", value)
+        request("/players/me", "PATCH", current.token, body, configuration = config) { result, error ->
             if (generation != expected) return@request
             gamePlayerIdSending = false
             if (error == null) {
@@ -828,16 +839,17 @@ object Cluefolk {
         onMain {
             if (!requireReady()) return@onMain
             val previous = session
-            val config = options
+            val config = options ?: return@onMain
             val player = previous?.playerId ?: anonymousPlayerId
-            val namespace = if (config != null && player != null) namespace(config, player) else null
+            val namespace = player?.let { namespace(config, it) }
             val app = context
+            var storageFailed = false
             if (namespace != null) {
                 try {
                     checkNotNull(storageTransfers).purge(namespace)
                     drainAccountTransfers()
                 } catch (_: Exception) {
-                    notifyError("STORAGE_UNAVAILABLE")
+                    storageFailed = true
                     storageIO.execute {
                         runCatching { SecureDrafts.open(app).clear(namespace) }
                         runCatching { SecureImages.open(app).clear(namespace) }
@@ -847,7 +859,8 @@ object Cluefolk {
             pendingPush = null
             gamePlayerId = null
             reset()
-            if (previous != null) request("/sessions/logout", token = previous.token) { _, _ -> }
+            if (previous != null) revoke(previous.token, config)
+            if (storageFailed && options === config) notifyError("STORAGE_UNAVAILABLE")
         }
     }
 
@@ -875,25 +888,22 @@ object Cluefolk {
                 notifyError("INVALID_CONTEXT")
                 return@onMain
             }
-            conversationContext = context
+            accountData.context = context
         }
     }
 
     @JvmStatic
     fun setAttributes(values: String) {
-        boundedJSON(values, 15_000, "The attributes JSON is larger than 15 KB")
+        boundedJSON(values, AccountData.MAX_ATTRIBUTE_BYTES, "The attributes JSON is larger than 15 KB")
         val incoming = JSONObject(values)
-        require(incoming.length() <= 64 && incoming.toString().toByteArray(Charsets.UTF_8).size <= 15_000)
+        require(incoming.length() <= AccountData.MAX_ATTRIBUTE_KEYS &&
+            incoming.toString().toByteArray(Charsets.UTF_8).size <= AccountData.MAX_ATTRIBUTE_BYTES)
         onMain {
             if (!requireReady()) return@onMain
-            val merged = JSONObject(attributeValues.toString())
-            incoming.keys().forEach { merged.put(it, incoming.get(it)) }
-            if (merged.length() > 64 || merged.toString().toByteArray(Charsets.UTF_8).size > 15_000) {
+            if (!accountData.stageAttributes(incoming)) {
                 notifyError("INVALID_ATTRIBUTES")
                 return@onMain
             }
-            attributeValues = merged
-            incoming.keys().forEach { attributeUnset.remove(it) }
             scheduleAttributes()
         }
     }
@@ -901,29 +911,26 @@ object Cluefolk {
     @JvmStatic
     fun unsetAttributes(keys: Array<String>) {
         val requested = keys.toSet()
-        require(requested.size <= 64)
+        require(requested.size <= AccountData.MAX_ATTRIBUTE_KEYS)
         onMain {
             if (!requireReady()) return@onMain
-            if ((attributeUnset + requested + attributeValues.keys().asSequence().toSet()).size > 64) {
+            if (!accountData.stageUnset(requested)) {
                 notifyError("INVALID_ATTRIBUTES")
                 return@onMain
-            }
-            requested.forEach {
-                attributeValues.remove(it)
-                attributeUnset.add(it)
             }
             scheduleAttributes()
         }
     }
 
     private fun scheduleAttributes(delay: Long = 300L) {
+        val config = options ?: return
         if (
             session == null ||
                 attributeScheduled ||
                 attributeSending ||
-                (attributeBatch == null &&
-                    attributeValues.length() == 0 &&
-                    attributeUnset.isEmpty())
+                (accountData.batch == null &&
+                    accountData.attributes.length() == 0 &&
+                    accountData.unset.isEmpty())
         )
             return
         val expected = generation
@@ -944,7 +951,7 @@ object Cluefolk {
                     }
                     return@postDelayed
                 }
-                if (attributeBatch == null) {
+                if (accountData.batch == null) {
                     attributeRevision = maxOf(attributeRevision + 1, System.currentTimeMillis())
                     val format =
                         java.text
@@ -955,28 +962,29 @@ object Cluefolk {
                             .put("observedAt", format.format(java.util.Date()))
                             .put("revision", attributeRevision)
                             .put("batchId", UUID.randomUUID().toString())
-                    if (attributeValues.length() > 0) {
-                        body.put("attributes", attributeValues)
-                        attributeValues = JSONObject()
-                        attributeBatch = Pair("/players/me/attributes", body)
+                    if (accountData.attributes.length() > 0) {
+                        body.put("attributes", accountData.attributes)
+                        accountData.attributes = JSONObject()
+                        accountData.batch = Pair("/players/me/attributes", body)
                     } else {
-                        body.put("keys", org.json.JSONArray(attributeUnset.toList()))
-                        attributeUnset.clear()
-                        attributeBatch = Pair("/players/me/attributes/unset", body)
+                        body.put("keys", org.json.JSONArray(accountData.unset.toList()))
+                        accountData.unset.clear()
+                        accountData.batch = Pair("/players/me/attributes/unset", body)
                     }
                 }
-                val batch = attributeBatch ?: return@postDelayed
+                val batch = accountData.batch ?: return@postDelayed
                 attributeSending = true
                 request(
                     batch.first,
                     if (batch.first.endsWith("/unset")) "POST" else "PATCH",
                     credential.token,
                     batch.second,
+                    configuration = config,
                 ) { _, error ->
                     if (generation != expected) return@request
                     attributeSending = false
                     if (error == null) {
-                        attributeBatch = null
+                        accountData.batch = null
                         scheduleAttributes()
                     } else {
                         notifyError(error)
@@ -994,7 +1002,7 @@ object Cluefolk {
                         }
                         val status = error.removePrefix("HTTP_").toIntOrNull()
                         if (status != null && status in 400..499 && status != 429)
-                            attributeBatch = null
+                            accountData.batch = null
                         scheduleAttributes(5_000)
                     }
                 }
@@ -1006,7 +1014,8 @@ object Cluefolk {
     @JvmStatic
     fun getUnreadCount(callback: UnreadCallback) {
         onMain {
-            if (!ready) {
+            val config = options
+            if (!ready || config == null) {
                 callback.complete(0, "NOT_READY")
                 return@onMain
             }
@@ -1028,13 +1037,20 @@ object Cluefolk {
                     callback.complete(known, null)
                     return@ensureSession
                 }
-                request("/unread-count", "GET", session?.token) { result, failure ->
+                val revision = accountData.storageRevision
+                request("/unread-count", "GET", session?.token, configuration = config) { result, failure ->
                     if (lifetime != currentLifetime) return@request
-                    if (generation != expected) {
+                    if (generation != expected || accountData.storageRevision != revision) {
                         callback.complete(0, "ACCOUNT_CHANGED")
                         return@request
                     }
-                    callback.complete(result?.optInt("count") ?: 0, failure)
+                    if (failure != null) {
+                        callback.complete(0, failure)
+                        return@request
+                    }
+                    val count = runCatching { parseUnreadCount(result?.opt("count")) }.getOrNull()
+                    if (count == null) callback.complete(0, "INVALID_RESPONSE")
+                    else callback.complete(count, null)
                 }
             }
         }
@@ -1129,54 +1145,56 @@ object Cluefolk {
     }
 
     internal fun bootstrap(callback: (JSONObject?, String?) -> Unit) {
-        if (!ready) {
+        val config = options
+        if (!ready || config == null) {
             callback(null, "NOT_READY")
             return
         }
         val expected = generation
-        ensureSession { error ->
-            if (error != null) {
-                callback(null, error)
-                return@ensureSession
-            }
-            request("/sessions/bootstrap", token = session?.token) { result, failure ->
+        fun exchange(retryOnUnauthorized: Boolean) {
+            ensureSession { error ->
+                val credential = session
                 if (generation != expected) {
                     callback(null, "ACCOUNT_CHANGED")
-                    return@request
+                    return@ensureSession
                 }
-                if (failure == "HTTP_401") {
-                    dropSession()
-                    ensureSession { refreshed ->
-                        if (refreshed != null) callback(null, refreshed)
-                        else
-                            request("/sessions/bootstrap", token = session?.token) { next, nextError
-                                ->
-                                if (generation == expected)
-                                    bootstrapResult(next, nextError, callback)
-                                else callback(null, "ACCOUNT_CHANGED")
-                            }
+                if (error != null || credential == null) {
+                    callback(null, error ?: "NOT_AUTHENTICATED")
+                    return@ensureSession
+                }
+                request("/sessions/bootstrap", token = credential.token, configuration = config) { result, failure ->
+                    val active = session
+                    if (generation != expected || active == null || active.token != credential.token) {
+                        callback(null, "ACCOUNT_CHANGED")
+                        return@request
                     }
-                } else bootstrapResult(result, failure, callback)
+                    if (retryOnUnauthorized && failure == "HTTP_401") {
+                        dropSession()
+                        exchange(retryOnUnauthorized = false)
+                    } else bootstrapResult(result, failure, active, config, callback)
+                }
             }
         }
+        exchange(retryOnUnauthorized = true)
     }
 
     private fun bootstrapResult(
         result: JSONObject?,
         error: String?,
+        account: Session,
+        config: Options,
         callback: (JSONObject?, String?) -> Unit,
     ) {
-        val account = session
-        val config = options
-        if (error != null || result == null || account == null || config == null) {
+        val code = (result?.opt("bootstrapCode") as? String)?.takeIf(String::isNotEmpty)
+        if (error != null || code == null) {
             callback(null, error ?: "INVALID_RESPONSE")
             return
         }
         val payload = try {
             BridgeMessages.bootstrap(
-                code = result.getString("bootstrapCode"),
+                code = code,
                 apiBaseUrl = origin(config.apiUrl),
-                context = JSONObject(conversationContext.toString()).put("_cluefolk", metadata),
+                context = JSONObject(accountData.context.toString()).put("_cluefolk", metadata),
                 appearance = theme?.let { JSONObject(it.json) },
                 logo = logo,
                 language = language,
@@ -1184,7 +1202,7 @@ object Cluefolk {
                 unreadCount = unreadCount,
                 eventCursor = eventCursor,
                 historySyncId = historySyncId,
-                historyPageCount = historyPages.size,
+                historyPageCount = if (initialHistory == null) 0 else 1,
                 session = account,
             )
         } catch (_: Exception) {
@@ -1221,31 +1239,33 @@ object Cluefolk {
     }
 
     private fun reset(clearCredentials: Boolean = true) {
-        generation = UUID.randomUUID().toString()
+        val resetGeneration = UUID.randomUUID().toString()
+        generation = resetGeneration
         identityRevision = UUID.randomUUID().toString()
         pendingSignIn = null
         val waiters = refreshWaiters
         refreshWaiters = null
-        waiters?.forEach { it("ACCOUNT_CHANGED") }
         session = null
         lastVerifiedExternalId = null
         anonymousPlayerId = null
         sliding = false
         unreadRefreshing = false
         gamePlayerIdSending = false
-        historyPages = emptyList()
+        initialHistory = null
         historySyncId = UUID.randomUUID().toString()
         eventCursor = null
-        if (unreadCount != null) notifyUnreadChanged(0)
+        val hadUnread = (unreadCount ?: 0) > 0
         unreadCount = null
         unreadObservedAt = null
         accountData.reset()
         attributeScheduled = false
         attributeSending = false
-        closeSupport()
         // The install secret lives in its own file and survives logout.
         if (clearCredentials)
             context.getSharedPreferences("cluefolk", Context.MODE_PRIVATE).edit { clear() }
+        closeSupport()
+        if (hadUnread && generation == resetGeneration) listener?.onCluefolkUnreadChanged(0)
+        waiters?.forEach { it("ACCOUNT_CHANGED") }
     }
 
     private fun request(
@@ -1253,15 +1273,15 @@ object Cluefolk {
         method: String = "POST",
         token: String? = null,
         body: JSONObject? = null,
+        configuration: Options,
         callback: (JSONObject?, String?) -> Unit,
     ) {
-        val config = options ?: return callback(null, "NOT_INITIALIZED")
         network.execute {
             var result: JSONObject? = null
             var error: String? = null
             try {
                 val connection =
-                    URL(origin(config.apiUrl) + "/v1/sdk" + path).openConnection()
+                    URL(origin(configuration.apiUrl) + "/v1/sdk" + path).openConnection()
                         as HttpURLConnection
                 try {
                     connection.instanceFollowRedirects = false
@@ -1278,8 +1298,11 @@ object Cluefolk {
                         }
                     }
                     val status = connection.responseCode
-                    if (status in 200..299) result = JSONObject(read(connection.inputStream))
-                    else {
+                    if (status in 200..299) {
+                        val payload = read(connection.inputStream)
+                        result = runCatching { JSONObject(payload) }.getOrNull()
+                        if (result == null) error = "INVALID_RESPONSE"
+                    } else {
                         error = "HTTP_$status"
                         // Error bodies are {"error":{"code":"..."}}; see errorCode.
                         result = runCatching { JSONObject(read(connection.errorStream)) }.getOrNull()

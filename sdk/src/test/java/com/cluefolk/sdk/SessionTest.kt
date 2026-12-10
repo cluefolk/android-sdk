@@ -14,6 +14,25 @@ import org.junit.Test
 
 class SessionTest {
     @Test
+    fun onlyACompleteHistoryPageCanSeedTheWidget() {
+        val complete = JSONObject("""{"conversations":[{"id":"c"}],"messages":[{"id":"m"}],"nextCursor":""}""")
+        assertEquals(complete, completeHistory(complete))
+        assertNull(completeHistory(null))
+        assertNull(completeHistory(JSONObject(complete.toString()).put("nextCursor", "next")))
+        assertNull(completeHistory(JSONObject(complete.toString()).put("nextCursor", JSONObject.NULL)))
+        assertNull(completeHistory(JSONObject("""{"conversations":[],"messages":[null],"nextCursor":""}""")))
+    }
+
+    @Test
+    fun unreadCountDistinguishesZeroFromAnInvalidResponse() {
+        assertEquals(0, parseUnreadCount(JSONObject("""{"count":0}""").opt("count")))
+        assertEquals(7, parseUnreadCount(JSONObject("""{"count":7.0}""").opt("count")))
+        for (invalid in listOf(null, JSONObject.NULL, "7", true, -1, 1.5, Int.MAX_VALUE.toLong() + 1)) {
+            assertThrows("count=$invalid", RuntimeException::class.java) { parseUnreadCount(invalid) }
+        }
+    }
+
+    @Test
     fun installSecretIs43Base64UrlCharactersOf32Bytes() {
         repeat(64) {
             val secret = InstallSecret.generate()

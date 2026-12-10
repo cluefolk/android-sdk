@@ -30,13 +30,29 @@ object UnityBridge {
 
     private fun player(): Class<*> = Class.forName("com.unity3d.player.UnityPlayer")
 
-    private fun host(): Activity = player().getField("currentActivity").get(null) as Activity
+    private fun host(): Activity? = try {
+        (player().getField("currentActivity").get(null) as? Activity)
+            ?.takeUnless { it.isFinishing || it.isDestroyed }
+    } catch (_: ReflectiveOperationException) {
+        null
+    }
+
+    private fun present(action: (Activity) -> Unit): Boolean {
+        val activity = host()
+        if (activity == null) {
+            Cluefolk.notifyError("NO_ACTIVITY")
+            return false
+        }
+        action(activity)
+        return true
+    }
 
     private fun send(
         type: String,
         requestId: String = "",
         error: String? = null,
         payload: String = "{}",
+        target: String = receiver,
     ) {
         val message =
             JSONObject()
@@ -51,7 +67,7 @@ object UnityBridge {
                 String::class.java,
                 String::class.java,
             )
-            .invoke(null, receiver, "OnNativeMessage", message.toString())
+            .invoke(null, target, "OnNativeMessage", message.toString())
     }
 
     @JvmStatic
@@ -62,33 +78,32 @@ object UnityBridge {
         gameObject: String,
     ) {
         main.post {
-            clearIdentityRequests("ACCOUNT_CHANGED")
-            receiver = gameObject
             try {
-                Cluefolk.setEventListener(object : Cluefolk.EventListener {
-                    override fun onCluefolkReady() { send("ready") }
-                    override fun onCluefolkOpened() { send("opened") }
-                    override fun onCluefolkClosed() { send("closed") }
-                    override fun onCluefolkUnreadChanged(count: Int) {
-                        send("unreadChanged", payload = JSONObject().put("count", count).toString())
-                    }
-                    override fun onCluefolkConversationCreated(conversationId: String) {
-                        send("conversationCreated", payload = JSONObject().put("conversationId", conversationId).toString())
-                    }
-                    override fun onCluefolkConversationStatusChanged(conversationId: String, status: String) {
-                        send("conversationStatusChanged", payload = JSONObject().put("conversationId", conversationId).put("status", status).toString())
-                    }
-                    override fun onCluefolkMessageSent(conversationId: String, messageId: String) {
-                        send("messageSent", payload = JSONObject().put("conversationId", conversationId).put("messageId", messageId).toString())
-                    }
-                    override fun onCluefolkError(code: String) {
-                        send("error", payload = JSONObject().put("code", code).toString())
-                    }
-                })
-                Cluefolk.initialize(host(), Cluefolk.Options(project, api, logo.ifEmpty { null }))
+                Cluefolk.initialize(checkNotNull(host()), Cluefolk.Options(project, api, logo.ifEmpty { null }))
             } catch (_: Exception) {
-                send("error", error = "INITIALIZATION_FAILED")
+                send("error", error = "INITIALIZATION_FAILED", target = gameObject)
+                return@post
             }
+            receiver = gameObject
+            clearIdentityRequests("ACCOUNT_CHANGED")
+            Cluefolk.setEventListener(object : Cluefolk.EventListener {
+                override fun onCluefolkReady() { send("ready") }
+                override fun onCluefolkOpened() { send("opened") }
+                override fun onCluefolkClosed() { send("closed") }
+                override fun onCluefolkUnreadChanged(count: Int) {
+                    send("unreadChanged", payload = JSONObject().put("count", count).toString())
+                }
+                override fun onCluefolkConversationCreated(conversationId: String) {
+                    send("conversationCreated", payload = JSONObject().put("conversationId", conversationId).toString())
+                }
+                override fun onCluefolkConversationStatusChanged(conversationId: String, status: String) {
+                    send("conversationStatusChanged", payload = JSONObject().put("conversationId", conversationId).put("status", status).toString())
+                }
+                override fun onCluefolkMessageSent(conversationId: String, messageId: String) {
+                    send("messageSent", payload = JSONObject().put("conversationId", conversationId).put("messageId", messageId).toString())
+                }
+                override fun onCluefolkError(code: String) { send("error", error = code) }
+            })
         }
     }
 
@@ -131,7 +146,7 @@ object UnityBridge {
 
     @JvmStatic
     fun open() {
-        main.post { Cluefolk.open(host()) }
+        main.post { present(Cluefolk::open) }
     }
 
     @JvmStatic
@@ -144,7 +159,7 @@ object UnityBridge {
     /** C# OpenChat: an empty [category] or [message] means none. */
     @JvmStatic
     fun openChat(category: String, message: String) {
-        main.post { Cluefolk.openChat(host(), category.ifEmpty { null }, message.ifEmpty { null }) }
+        main.post { present { Cluefolk.openChat(it, category.ifEmpty { null }, message.ifEmpty { null }) } }
     }
 
     @JvmStatic
@@ -152,7 +167,9 @@ object UnityBridge {
         val data = JSONObject(json)
         val values = data.keys().asSequence().associateWith { data.getString(it) }
         if (values["origin"] != "cluefolk") return false
-        if (opened) main.post { Cluefolk.openFromPush(host(), values) }
+        if (opened) main.post {
+            if (!present { Cluefolk.openFromPush(it, values) }) Cluefolk.handlePush(values)
+        }
         else Cluefolk.handlePush(values)
         return true
     }

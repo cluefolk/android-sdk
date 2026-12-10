@@ -109,4 +109,18 @@ class AccountDataTest {
         data.reset()
         assertNotEquals(bobRevision, data.storageRevision)
     }
+
+    @Test fun assigningAttributesSharesTheKeyBudgetWithPendingRemovals() {
+        val data = AccountData()
+        val keys = (1..64).map { "field$it" }.toSet()
+        assertTrue(data.stageUnset(keys))
+
+        assertFalse(data.stageAttributes(JSONObject().put("newField", 1)))
+        assertEquals(0, data.attributes.length())
+        assertEquals(keys, data.unset)
+
+        assertTrue(data.stageAttributes(JSONObject().put("field1", 1)))
+        assertEquals(1, data.attributes.getInt("field1"))
+        assertEquals(keys - "field1", data.unset)
+    }
 }

@@ -18,7 +18,7 @@ The SDK is on Maven Central, which new Android projects already list in their re
 
 ```kotlin
 dependencies {
-    implementation("com.cluefolk:android-sdk:0.4.0")
+    implementation("com.cluefolk:android-sdk:0.4.1")
 }
 ```
 
@@ -98,7 +98,7 @@ With a provider, `open` and `openChat` ask it once for a token while the player 
 
 When the anonymous history moves to the account, the player's unsent drafts and image previews on the device move with it. Sessions last 30 days and extend with use. If the project requires sign-in, anonymous sessions fail with `IDENTITY_REQUIRED`.
 
-SDK 0.4.0 requires the server's `GET /v1/sdk/sessions/merges` API. A new verified session reads its durable, device-scoped merge receipts before replacing credentials, then journals local moves. Lost login responses and failed history preloads can be retried without losing the sources. Deploy the matching server schema/API before distributing the SDK.
+SDK 0.4.1 requires the server's `GET /v1/sdk/sessions/merges` API. A new verified session reads its durable, device-scoped merge receipts before replacing credentials, then journals local moves. Lost login responses and failed local storage updates can be retried without losing the sources. Deploy the matching server schema/API before distributing the SDK.
 
 ## Context for the support team
 

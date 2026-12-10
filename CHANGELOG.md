@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 — 2026-12-10
+
+- Complete sign-in without fetching the remaining conversation history pages.
+- Keep account changes and bridge replies tied to the native session that started them.
+- Renew the support token once when requests overlap and recover the realtime feed after a stalled connection.
+- Fetch the conversation list from the API and catch up messages received during the first history read.
+
 ## 0.4.0 — 2026-12-09
 
 - `Cluefolk.openChat(activity, category, message)` replaces `openConversation`: it opens the player's chat (the active conversation, or a new message) with an optional preselected category and a prefilled message. `open(activity)` still opens the home screen, and a tapped notification opens the chat.

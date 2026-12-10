@@ -6,7 +6,7 @@ plugins {
     id("com.vanniktech.maven.publish")
 }
 group = "com.cluefolk"
-version = "0.4.0"
+version = "0.4.1"
 android {
     namespace = "com.cluefolk.sdk"
     compileSdk = 34

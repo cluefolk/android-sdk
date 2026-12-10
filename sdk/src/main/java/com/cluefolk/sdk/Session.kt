@@ -4,6 +4,23 @@ import java.security.SecureRandom
 import java.util.Random
 import org.json.JSONObject
 
+internal fun parseUnreadCount(value: Any?): Int {
+    val number = value as? Number ?: throw IllegalArgumentException("Expected a numeric unread count")
+    val count = number.toString().toBigDecimal().intValueExact()
+    require(count >= 0) { "Unread count cannot be negative" }
+    return count
+}
+
+/** A partial snapshot cannot seed the message cache. The WebView loads those messages on demand. */
+internal fun completeHistory(page: JSONObject?): JSONObject? {
+    if (page == null || page.opt("nextCursor") != "") return null
+    for (field in listOf("conversations", "messages")) {
+        val rows = page.optJSONArray(field) ?: return null
+        if ((0 until rows.length()).any { rows.optJSONObject(it) == null }) return null
+    }
+    return page
+}
+
 internal data class Session(
     val token: String,
     val expires: Long,
